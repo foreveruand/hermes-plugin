@@ -90,3 +90,23 @@ def test_gamekee_name_map_covers_targets():
     assert set(name_map) <= names
     assert all(isinstance(v, str) and v for v in name_map.values())
     assert len(name_map) >= 25
+
+
+def test_diagnose_tolerates_short_skill_targets():
+    """A GameKee page may list only the skill slots it rates — [10, 10] even [10].
+    diagnose() must compare the span both lists cover instead of indexing three
+    always, or one short target breaks the whole wall with IndexError."""
+    scale = dict(DEFAULT_AFFIX_SCALE)
+    entry = {"skills": [1, 1, 1], "gear": {}}
+    cases = [
+        ({"name": "缺爆裂列", "note": "无需", "affix_priority": ["最大装弹数"], "skills": [10, 10]}, 2),
+        ({"name": "只给首位", "note": "无需", "affix_priority": ["最大装弹数"], "skills": [10]}, 1),
+        ({"name": "有词条要求", "note": "", "affix_priority": ["攻击力"], "skills": [10, 10]}, 2),
+    ]
+    for target, expected in cases:
+        diag = advisor.diagnose(entry, target, scale)
+        assert diag["skills"]["gap"] == 9 * expected
+        text = "".join(diag["actions"])
+        assert "补技能等级" in text
+        assert "技能1 1→10" in text
+        assert "爆裂" not in text

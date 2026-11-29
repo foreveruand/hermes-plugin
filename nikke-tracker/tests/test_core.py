@@ -28,7 +28,12 @@ def _slots(a="攻击力", av=14.63, b="暴击率", bv=2.30, c="", cv=0.0):
 def test_bootstrap_shape_and_score(env):
     data = core.bootstrap()
     assert data["counts"]["targets"] == 86
-    expected_owned = len(core.modules().db.load_progress()["characters"])
+    # Owned counts the bundled targets the progress file covers — a profile may
+    # carry characters the shipped list no longer has, so compare against the
+    # intersection instead of every progress entry.
+    progress = core.modules().db.load_progress()["characters"]
+    bundled = {t["name"] for t in core.modules().db.load_targets()["characters"]}
+    expected_owned = len(bundled & set(progress))
     assert data["counts"]["owned"] == expected_owned
     assert expected_owned >= 20
     assert len({c["name"] for c in data["characters"]}) == 86

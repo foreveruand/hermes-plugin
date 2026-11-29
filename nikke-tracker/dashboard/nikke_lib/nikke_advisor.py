@@ -449,8 +449,20 @@ def diagnose(entry: dict[str, Any], target: dict[str, Any], scale: dict[str, flo
         grade = "起步"
 
     skills = list(entry.get("skills") or [1, 1, 1])
+    # A guide may list only the skills it rates (e.g. [10, 10] or even [10]); compare
+    # position by position over the span both lists actually cover instead of assuming
+    # three entries, or a short target raises IndexError for the whole wall.
     skills_target = list(target.get("skills") or [10, 10, 10])
     skill_gap = sum(max(0, t - c) for c, t in zip(skills, skills_target))
+
+    def _skill_gaps() -> list[str]:
+        labels = ("技能1", "技能2", "爆裂")
+        span = min(len(labels), len(skills), len(skills_target))
+        return [
+            f"{labels[i]} {skills[i]}→{skills_target[i]}"
+            for i in range(span)
+            if skills[i] < skills_target[i]
+        ]
 
     actions: list[str] = []
     overflow: list[str] = []
@@ -461,15 +473,13 @@ def diagnose(entry: dict[str, Any], target: dict[str, Any], scale: dict[str, flo
         grade = "达标"
         core_summary = "核心词条无特殊要求（一图流）"
         target_total = 0
-        if skill_gap:
-            labels = ("技能1", "技能2", "爆裂")
-            gaps = [f"{labels[i]} {skills[i]}→{skills_target[i]}" for i in range(3) if skills[i] < skills_target[i]]
+        gaps = _skill_gaps()
+        if gaps:
             actions.append(f"补技能等级：{'，'.join(gaps)}（共 +{skill_gap} 级）")
         actions.append("一图流核心词条无特殊要求，现有词条已可正常使用，无需洗练")
     else:
-        if skill_gap:
-            labels = ("技能1", "技能2", "爆裂")
-            gaps = [f"{labels[i]} {skills[i]}→{skills_target[i]}" for i in range(3) if skills[i] < skills_target[i]]
+        gaps = _skill_gaps()
+        if gaps:
             actions.append(f"补技能等级：{'，'.join(gaps)}（共 +{skill_gap} 级）")
 
         bad_pieces = [p for p in pieces if p["bad"]]
