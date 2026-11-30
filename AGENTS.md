@@ -13,6 +13,14 @@ hermes plugins validate ./<plugin>      # catalog 门禁；--install-deps 可安
 
 修改插件代码后，先提交插件代码，再把 `hermes-pack.yaml` 中对应条目的 `ref` 改成包含该改动的完整 40 位 commit SHA（分支名/标签会被拒绝），另起一次提交更新 pack。ref 指向代码提交，通常不是 pack 更新提交自身。
 
+## Version numbers
+
+- Every commit that changes a plugin's code or behavior must bump that plugin's version to the **next** value after the one in its parent commit. Skipping versions is not allowed. This applies to every version field the plugin ships, currently `plugin.yaml` `version` and `dashboard/manifest.json` `version`.
+- Bump exactly one step per commit: `1.2.1` → `1.2.2`, `1.2.9` → `1.3.0`, `1.9.0` → `2.0.0`. A commit that jumps from `1.2.1` to `1.6.0` is invalid even when the change is large; land the intervening numbers in separate commits instead.
+- Never pre-bump a future version: do not commit code carrying a version several steps ahead of the parent commit and fill in the intermediate numbers later.
+- When a batch of work spans several commits, each commit still bumps by one from its own parent, so the final number is the accumulated step count, not an arbitrary target.
+- If the fields start at different values (for example `plugin.yaml` at `1.2.1` and `dashboard/manifest.json` at `1.6.0`), bump each field independently from its own previous committed value.
+
 ## 插件契约
 
 - `__init__.py` 必须提供 `register(ctx)`；`plugin.yaml` 声明 `name`、`version`、`description`、`provides_tools`、`provides_hooks`、`provides_middleware` 等。实际注册的工具/命令/hook 要与 manifest 一致，`doctor`/`validate` 会比对。
