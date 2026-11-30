@@ -1,5 +1,7 @@
 """Unit tests for RSSScheduler."""
 
+import json
+
 import pytest
 from datetime import datetime
 from plugins.airss.config import AIRSSConfig
@@ -92,7 +94,6 @@ async def test_scheduler_fetch_and_delivery(tmp_path):
 
 
 def test_gateway_process_detection(tmp_path):
-    import json
     import os
 
     from plugins.airss import _is_gateway_process
@@ -114,3 +115,56 @@ def test_gateway_process_detection(tmp_path):
 
     lock.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
     assert _is_gateway_process(tmp_path) is False
+
+
+@pytest.mark.asyncio
+async def test_manual_fetch_request_runs_once(tmp_path):
+    """面板写的「更新全部」请求只被 scheduler 取走一次并写回结果。"""
+    db = Database(tmp_path / "test_manual.db")
+    await db.init_db()
+    config = AIRSSConfig()
+
+    class MockFetcher(RSSFetcher):
+        async def fetch_feed(self, url, **kwargs):
+            return FetchResult(
+                success=True,
+                articles=[
+                    RSSArticle(
+                        title="Manual Fetch",
+                        link="https://example.com/manual",
+                        guid="manual-1",
+                        content="body",
+                    )
+                ],
+            )
+
+    scheduler = RSSScheduler(None, db, MockFetcher(), config)
+    sub = RSSSubscription(
+        name="ManualFeed",
+        url="https://example.com/manual.xml",
+        interval=5,
+        source_group_id=1,
+    )
+    sub_id = await db.add_subscription(sub)
+    sub.id = sub_id
+
+    await db.set_board_config(
+        "manual_fetch_request",
+        json.dumps({"requested_at": "2026-11-30T00:00:00+00:00"}),
+    )
+    await scheduler._handle_manual_fetch()
+
+    status = json.loads(await db.get_board_config("manual_fetch_status"))
+    assert status["state"] == "done"
+    assert status["requested_at"] == "2026-11-30T00:00:00+00:00"
+    assert status["fetched"] == 1
+    assert status["new_articles"] == 1
+    assert status["failed"] == 0
+    assert await db.get_board_config("manual_fetch_request") is None
+
+    # 没有新请求时不会再抓一遍（finished_at 不变）
+    await scheduler._handle_manual_fetch()
+    again = json.loads(await db.get_board_config("manual_fetch_status"))
+    assert again["finished_at"] == status["finished_at"]
+
+    await db.close()

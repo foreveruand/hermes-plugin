@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,6 +25,10 @@ from .models import RSSArticle, RSSGroup, RSSSubscription, Subscriber
 from .render import render_digest_images
 
 logger = logging.getLogger("airss")
+
+# 展板「更新全部」桥：面板进程写请求，gateway 的 scheduler 取走并执行。
+_MANUAL_FETCH_REQUEST_KEY = "manual_fetch_request"
+_MANUAL_FETCH_STATUS_KEY = "manual_fetch_status"
 
 
 def match_cron_field(field_str: str, val: int, min_val: int, max_val: int) -> bool:
@@ -198,6 +203,9 @@ class RSSScheduler:
                 now = datetime.now()
                 now_utc = datetime.now(timezone.utc)
 
+                # 0. 展板「更新全部」留下的手动抓取请求（只在 gateway 里执行）
+                await self._handle_manual_fetch()
+
                 # 1. Check subscriptions due for fetch
                 await self._check_and_fetch_due_subscriptions(now)
 
@@ -307,6 +315,62 @@ class RSSScheduler:
                 await self.deliver_subscription_articles(sub, new_article_ids=set())
         except Exception as exc:
             logger.error("Error recovering unpushed backlogs: %s", exc, exc_info=True)
+
+    async def _handle_manual_fetch(self) -> None:
+        """执行展板提交的一次性「更新全部」请求。
+
+        面板进程只写 board_config 请求；这里原子取走，抓取全部未暂停的订阅，
+        把结果写回状态供面板轮询。推送、AI 过滤走与定时抓取完全相同的路径。
+        """
+        raw = await self.db.take_board_config(_MANUAL_FETCH_REQUEST_KEY)
+        if not raw:
+            return
+        try:
+            requested_at = str((json.loads(raw) or {}).get("requested_at") or "")
+        except Exception:
+            requested_at = ""
+        status = {
+            "state": "running",
+            "requested_at": requested_at,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "fetched": 0,
+            "failed": 0,
+            "new_articles": 0,
+        }
+        await self.db.set_board_config(
+            _MANUAL_FETCH_STATUS_KEY, json.dumps(status, ensure_ascii=False)
+        )
+        try:
+            subscriptions = await self.db.get_all_subscriptions()
+            for sub in subscriptions:
+                if sub.stop:
+                    continue
+                try:
+                    new_count = await self.fetch_subscription(sub)
+                    status["fetched"] += 1
+                    status["new_articles"] += int(new_count or 0)
+                except Exception as exc:
+                    status["failed"] += 1
+                    logger.warning(
+                        "Manual fetch failed for subscription %s (%s): %s",
+                        sub.id,
+                        sub.name,
+                        exc,
+                    )
+            status["state"] = "error" if status["failed"] and not status["fetched"] else "done"
+        except Exception as exc:
+            status["state"] = "error"
+            status["error"] = str(exc)
+            logger.error("Manual fetch failed: %s", exc, exc_info=True)
+        status["finished_at"] = datetime.now(timezone.utc).isoformat()
+        await self.db.set_board_config(
+            _MANUAL_FETCH_STATUS_KEY, json.dumps(status, ensure_ascii=False)
+        )
+        logger.info(
+            "Manual fetch finished: %s new article(s), %s failed",
+            status["new_articles"],
+            status["failed"],
+        )
 
     async def _check_and_fetch_due_subscriptions(self, now: datetime) -> None:
         subscriptions = await self.db.get_all_subscriptions()

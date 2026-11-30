@@ -901,6 +901,29 @@ class Database:
                 )
             await conn.commit()
 
+    async def take_board_config(self, key: str) -> Optional[str]:
+        """取出并删除一个 board_config 键（先读后按值删，避免吞掉新写入）。
+
+        用于跨进程的一次性请求，例如展板「更新全部」写给 scheduler 的抓取请求：
+        只有取到值的一方执行，另一个进程拿不到同一份请求。
+        """
+        async with self._acquire() as conn:
+            try:
+                cursor = await conn.execute(
+                    "SELECT value FROM board_config WHERE key = ?", (key,)
+                )
+                row = await cursor.fetchone()
+            except Exception:
+                return None
+            if row is None:
+                return None
+            value = row["value"]
+            await conn.execute(
+                "DELETE FROM board_config WHERE key = ? AND value = ?", (key, value)
+            )
+            await conn.commit()
+            return value
+
     # ==================== AI Filter Cache Operations ====================
 
     async def get_article_ai_filter_results(

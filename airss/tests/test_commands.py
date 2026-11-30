@@ -85,3 +85,89 @@ async def test_rssgroup_delete_guard(tmp_path):
         assert "未找到" in await handlers.cmd_rss_group("del 999")
     finally:
         await db.close()
+
+
+class _FakePlatform:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeSource:
+    """替身：插件的命令处理器只按属性读取会话来源。"""
+
+    def __init__(self, platform="telegram", chat_id="628000001", thread_id=""):
+        self.platform = _FakePlatform(platform)
+        self.chat_id = chat_id
+        self.thread_id = thread_id
+
+
+@pytest.mark.asyncio
+async def test_rssadd_binds_calling_session(tmp_path):
+    db, handlers = await _handlers(tmp_path)
+    try:
+        reply = await handlers.cmd_rss_add(
+            "https://example.com/new-feed.xml 测试订阅",
+            source=_FakeSource(chat_id="628000001"),
+        )
+        assert "成功添加订阅" in reply
+        assert "telegram:628000001" in reply
+
+        sub = await db.get_subscription_by_url("https://example.com/new-feed.xml")
+        assert sub is not None
+        assert await db.get_subscriber(sub.id, "telegram:628000001") is not None
+
+        # 话题/子频道：UMO 带上 thread_id
+        await handlers.cmd_rss_add(
+            "https://example.com/thread-feed.xml 话题订阅",
+            source=_FakeSource(chat_id="-100123", thread_id="42"),
+        )
+        thread_sub = await db.get_subscription_by_url("https://example.com/thread-feed.xml")
+        assert await db.get_subscriber(thread_sub.id, "telegram:-100123:42") is not None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rssadd_without_messaging_source_does_not_bind(tmp_path):
+    db, handlers = await _handlers(tmp_path)
+    try:
+        # CLI 没有 source；local 平台也不是消息接收端。
+        for args, source in (
+            ("https://example.com/cli-feed.xml CLI 订阅", None),
+            ("https://example.com/local-feed.xml 本机订阅", _FakeSource(platform="local")),
+        ):
+            reply = await handlers.cmd_rss_add(args, source=source)
+            assert "成功添加订阅" in reply
+            assert "推送接收端" not in reply
+
+        for url in ("https://example.com/cli-feed.xml", "https://example.com/local-feed.xml"):
+            sub = await db.get_subscription_by_url(url)
+            assert await db.get_subscribers(sub.id) == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rssadd_existing_subscription_binds_once(tmp_path):
+    db, handlers = await _handlers(tmp_path)
+    try:
+        await handlers.cmd_rss_add("https://example.com/existing-feed.xml 已有订阅")
+        sub = await db.get_subscription_by_url("https://example.com/existing-feed.xml")
+
+        source = _FakeSource(chat_id="628000002")
+        first = await handlers.cmd_rss_add(
+            "https://example.com/existing-feed.xml", source=source
+        )
+        assert "该订阅源已存在" in first
+        assert "已把当前会话绑定为推送接收端" in first
+        assert await db.get_subscriber(sub.id, "telegram:628000002") is not None
+
+        # 已绑定后重复添加只提示已存在，不重复插入
+        second = await handlers.cmd_rss_add(
+            "https://example.com/existing-feed.xml", source=source
+        )
+        assert "该订阅源已存在" in second
+        assert "已把当前会话绑定" not in second
+        assert len(await db.get_subscribers(sub.id)) == 1
+    finally:
+        await db.close()

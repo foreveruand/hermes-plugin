@@ -7,6 +7,7 @@ Hermes dashboard 进程才装 fastapi，测试里用最小 stub 加载模块，�
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 import sys
 import types
@@ -738,6 +739,74 @@ def test_board_settings_defaults_and_save(api, tmp_path):
     assert exc.value.status_code == 400
 
 
+def test_board_reading_settings_roundtrip(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    # 缺省开：与旧版 localStorage 的默认值保持一致
+    assert api.board_settings()["reading"] == {"scroll_read": True}
+    assert api.board_meta()["reading"] == {"scroll_read": True}
+
+    saved = api.board_set_reading_settings({"scroll_read": False})
+    assert saved["ok"] is True
+    assert saved["reading"] == {"scroll_read": False}
+    assert api.board_settings()["reading"] == {"scroll_read": False}
+    assert api.board_meta()["reading"] == {"scroll_read": False}
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_reading_settings({"scroll_read": "0"})
+    assert exc.value.status_code == 400
+
+
+def test_board_manual_fetch_request_and_status(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    idle = api.board_fetch_status()
+    assert idle["available"] is True
+    assert idle["pending"] is False
+
+    first = api.board_fetch_now()
+    assert first["ok"] is True
+    assert first["pending"] is True
+    assert first["requested_at"]
+
+    # 已有未处理的请求时不重复排队
+    second = api.board_fetch_now()
+    assert second["requested_at"] == first["requested_at"]
+
+    pending = api.board_fetch_status()
+    assert pending["state"] == "pending"
+    assert pending["pending"] is True
+    assert pending["requested_at"] == first["requested_at"]
+
+    # 模拟 gateway 取走请求并写回结果
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM board_config WHERE key = 'manual_fetch_request'")
+    conn.execute(
+        "INSERT INTO board_config (key, value) VALUES ('manual_fetch_status', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (
+            json.dumps(
+                {
+                    "state": "done",
+                    "requested_at": first["requested_at"],
+                    "new_articles": 3,
+                }
+            ),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    done = api.board_fetch_status()
+    assert done["state"] == "done"
+    assert done["pending"] is False
+    assert done["new_articles"] == 3
+
+
 def test_subscription_visibility_filters_board_and_list(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
@@ -1244,3 +1313,30 @@ def test_filtered_articles_are_not_unread(api, tmp_path):
     assert meta["subscriptions"][0]["unread"] == 0
     # 「已过滤」视图仍然能看到它
     assert [i["title"] for i in api.board_items(view="filtered")["items"]] == ["未推送文章"]
+
+
+def test_long_subscription_url_is_accepted(api, tmp_path):
+    """RSSHub/站点筛选 URL 常超过 500 字符，只有异常大的输入才应被拒绝。"""
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    long_url = "https://example.com/feed.xml?" + "&".join(
+        "p%d=value" % i for i in range(120)
+    )
+    assert 500 < len(long_url) < api._SUB_URL_MAX_CHARS
+
+    created = api.board_create_subscription({"url": long_url, "name": "长链接订阅"})
+    assert created["ok"] is True
+    sub_id = created["subscription"]["id"]
+    assert created["subscription"]["url"] == long_url
+
+    edited_url = long_url + "&extra=1"
+    updated = api.board_update_subscription(sub_id, {"url": edited_url})
+    assert updated["subscription"]["url"] == edited_url
+
+    too_long = "https://example.com/feed.xml?x=" + "a" * api._SUB_URL_MAX_CHARS
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_create_subscription({"url": too_long, "name": "超长"})
+    assert exc.value.status_code == 400
+    assert "max" in exc.value.detail

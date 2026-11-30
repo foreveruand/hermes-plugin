@@ -13,6 +13,34 @@ from .scheduler import RSSScheduler
 
 logger = logging.getLogger("airss")
 
+# 这些会话没有可推送的消息接收端：/rssadd 仍可添加订阅，但不自动绑定接收端。
+_NON_MESSAGING_PLATFORMS = frozenset({
+    "", "local", "cli", "tui", "desktop", "api_server", "gateway", "kanban",
+    "webhook", "msgraph_webhook",
+})
+
+
+def _source_umo(source: Any) -> str:
+    """把命令来源会话转成 airss 的推送 UMO（``platform:chat_id[:thread_id]``）。
+
+    Hermes 仅在插件命令声明 ``source`` 参数时传入会话来源；CLI/桌面等非消息
+    会话为 None，此时返回空串，调用方不自动绑定接收端。
+    """
+    if source is None:
+        return ""
+    platform = getattr(source, "platform", "")
+    platform_name = str(getattr(platform, "value", platform) or "").strip().lower()
+    if platform_name in _NON_MESSAGING_PLATFORMS:
+        return ""
+    chat_id = str(getattr(source, "chat_id", "") or "").strip()
+    if not chat_id:
+        return ""
+    umo = f"{platform_name}:{chat_id}"
+    thread_id = str(getattr(source, "thread_id", "") or "").strip()
+    if thread_id:
+        umo += f":{thread_id}"
+    return umo
+
 
 class RSSCommandHandlers:
     """Handlers for in-session slash commands."""
@@ -46,7 +74,7 @@ class RSSCommandHandlers:
             )
         return "\n".join(lines)
 
-    async def cmd_rss_add(self, raw_args: str) -> str:
+    async def cmd_rss_add(self, raw_args: str, source: Any = None) -> str:
         """Add a new RSS subscription: /rssadd <url> [name]."""
         parts = raw_args.strip().split(maxsplit=1)
         if not parts:
@@ -54,9 +82,15 @@ class RSSCommandHandlers:
 
         url = parts[0]
         name = parts[1] if len(parts) > 1 else ""
+        umo = _source_umo(source)
 
         existing = await self.db.get_subscription_by_url(url)
         if existing:
+            if await self._bind_source(existing.id, umo):
+                return (
+                    f"⚠️ 该订阅源已存在：`[ID {existing.id}]` {existing.name}\n"
+                    f"已把当前会话绑定为推送接收端：`{umo}`"
+                )
             return f"⚠️ 该订阅源已存在：`[ID {existing.id}]` {existing.name}"
 
         # Probe feed for title if name is omitted
@@ -71,7 +105,25 @@ class RSSCommandHandlers:
             source_group_id=1,
         )
         new_id = await self.db.add_subscription(sub)
-        return f"✅ 成功添加订阅 `[ID {new_id}]` **{name}**\n地址: {url}"
+        message = f"✅ 成功添加订阅 `[ID {new_id}]` **{name}**\n地址: {url}"
+        if umo:
+            if await self._bind_source(new_id, umo):
+                message += f"\n推送接收端：`{umo}`（当前会话）"
+            else:
+                message += (
+                    f"\n⚠️ 未能自动绑定推送接收端，可在「编辑订阅」里手动绑定 `{umo}`"
+                )
+        return message
+
+    async def _bind_source(self, subscription_id: int, umo: str) -> bool:
+        """Bind *umo* to a subscription unless already bound; True when bound now."""
+        if not umo:
+            return False
+        if await self.db.get_subscriber(subscription_id, umo) is not None:
+            return False
+        return await self.db.add_subscriber(
+            Subscriber(subscription_id=subscription_id, umo=umo)
+        ) is not None
 
     async def cmd_rss_del(self, raw_args: str) -> str:
         """Delete a subscription: /rssdel <id>."""

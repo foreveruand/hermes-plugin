@@ -297,6 +297,23 @@
       marginBottom: 14, display: "flex", flexDirection: "column", gap: 8,
     },
     note: { fontSize: 12, opacity: 0.7, lineHeight: 1.6 },
+    tipWrap: { position: "relative", display: "inline-flex", alignItems: "center", flexShrink: 0 },
+    tipIcon: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      width: 15, height: 15, borderRadius: 999, border: "1px solid rgba(127,127,127,.55)",
+      fontSize: 10, lineHeight: 1, fontWeight: 700, opacity: 0.55, cursor: "help",
+      userSelect: "none", flexShrink: 0,
+    },
+    tipIconOn: { opacity: 0.95, background: "rgba(127,127,127,.2)" },
+    tipBubble: {
+      position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 90,
+      width: "max-content", maxWidth: "min(420px, calc(100vw - 48px))",
+      padding: "8px 10px", borderRadius: 8, fontSize: 12, lineHeight: 1.6,
+      fontWeight: 400, textAlign: "left", whiteSpace: "normal",
+      background: "var(--background, #1c1c1e)", color: "inherit",
+      border: "1px solid rgba(127,127,127,.4)",
+      boxShadow: "0 12px 30px rgba(0,0,0,.35)",
+    },
     formGrid: {
       display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
       marginTop: 10,
@@ -385,15 +402,82 @@
       justifyContent: "center", flexShrink: 0,
     },
     iconBtnOn: { background: "rgba(127,127,127,.28)" },
-    /* 窄屏：筛选/分组按钮单行横向滚动，不再堆成好几行 */
-    chipScroll: {
-      display: "flex", gap: 6, flexWrap: "nowrap", overflowX: "auto",
-      paddingBottom: 2, marginBottom: 8, WebkitOverflowScrolling: "touch",
+    /* 顶部筛选：三个下拉 + 搜索浮层 + 视图切换，全部挤在同一行。
+       浮层用 absolute 定位，不参与布局，点开时不会把旁边的按钮挤走。 */
+    toolbarWrap: { position: "relative", marginBottom: 10 },
+    toolbarRow: { display: "flex", alignItems: "center", gap: 8, minHeight: 32, minWidth: 0 },
+    dd: { position: "relative", display: "inline-flex", minWidth: 0 },
+    ddTrigger: {
+      display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, maxWidth: "100%",
+      padding: "4px 11px", borderRadius: 999, fontSize: 13, cursor: "pointer",
+      border: "1px solid rgba(127,127,127,.4)", background: "transparent", color: "inherit",
+      whiteSpace: "nowrap",
     },
-    menuBox: {
-      display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center",
-      padding: "10px 12px", marginBottom: 10, borderRadius: 10,
-      border: "1px solid rgba(127,127,127,.3)", background: "rgba(127,127,127,.06)",
+    ddTriggerOn: { background: "rgba(127,127,127,.28)" },
+    ddLabel: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
+    ddIcon: { display: "inline-flex", opacity: 0.7, flexShrink: 0 },
+    ddChev: { display: "inline-flex", opacity: 0.55, flexShrink: 0 },
+    ddMenu: {
+      position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 60,
+      minWidth: 200, maxWidth: "min(320px, calc(100vw - 32px))",
+      maxHeight: 320, overflowY: "auto", padding: 6, borderRadius: 10,
+      background: "var(--background, #1c1c1e)", color: "inherit",
+      border: "1px solid rgba(127,127,127,.35)",
+      boxShadow: "0 14px 36px rgba(0,0,0,.4)",
+    },
+    ddMenuWide: { left: 0, right: 0, minWidth: 0, maxWidth: "none" },
+    ddMenuItem: {
+      display: "flex", alignItems: "center", gap: 8, width: "100%",
+      padding: "7px 8px", border: 0, borderRadius: 7, background: "transparent",
+      color: "inherit", font: "inherit", fontSize: 13, textAlign: "left", cursor: "pointer",
+    },
+    ddMenuItemOn: { background: "rgba(127,127,127,.24)", fontWeight: 700 },
+    ddMenuHead: { padding: "8px 8px 2px", fontSize: 11, opacity: 0.55, fontWeight: 600 },
+    ddCount: { marginLeft: "auto", opacity: 0.55, fontSize: 11, fontVariantNumeric: "tabular-nums" },
+    searchPop: {
+      position: "absolute", top: "calc(100% + 6px)", right: 0, zIndex: 65,
+      width: 340, maxWidth: "calc(100vw - 24px)", padding: 8, borderRadius: 10,
+      background: "var(--background, #1c1c1e)", color: "inherit",
+      border: "1px solid rgba(127,127,127,.35)",
+      boxShadow: "0 16px 40px rgba(0,0,0,.45)",
+    },
+    searchField: {
+      display: "flex", alignItems: "center", gap: 7, padding: "0 9px",
+      borderRadius: 8, border: "1px solid rgba(127,127,127,.4)",
+    },
+    searchInput: {
+      flex: 1, minWidth: 0, padding: "7px 0", border: 0, outline: "none",
+      background: "transparent", color: "inherit", font: "inherit", fontSize: 13,
+    },
+    searchHint: {
+      display: "flex", alignItems: "center", gap: 6, padding: "7px 2px 1px",
+      fontSize: 11, opacity: 0.65,
+    },
+    linkBtn: {
+      padding: "0 2px", border: 0, background: "transparent", color: "inherit",
+      font: "inherit", fontSize: 11, cursor: "pointer", textDecoration: "underline",
+    },
+    fabWrap: {
+      position: "fixed", right: 20, bottom: 20, zIndex: 900,
+      display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 10,
+    },
+    fab: {
+      display: "inline-flex", alignItems: "center", gap: 8, height: 42,
+      padding: "0 16px 0 12px", borderRadius: 999, border: 0,
+      background: "#3f74e0", color: "#fff", fontSize: 13, fontWeight: 600,
+      cursor: "pointer", boxShadow: "0 10px 26px rgba(0,0,0,.38)",
+    },
+    fabCount: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      minWidth: 20, height: 20, padding: "0 5px", borderRadius: 999,
+      background: "rgba(255,255,255,.22)", fontSize: 11, fontVariantNumeric: "tabular-nums",
+    },
+    fabConfirm: { background: "#3f74e0", borderColor: "transparent", color: "#fff", fontWeight: 600 },
+    fabPanel: {
+      width: 300, maxWidth: "calc(100vw - 28px)", padding: 12, borderRadius: 12,
+      background: "var(--background, #1c1c1e)", color: "inherit", fontSize: 13,
+      border: "1px solid rgba(127,127,127,.35)",
+      boxShadow: "0 18px 44px rgba(0,0,0,.45)",
     },
   };
 
@@ -423,6 +507,40 @@
       viewBox: "0 0 16 16", width: 16, height: 16, fill: "none",
       stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round",
       "aria-hidden": "true", focusable: "false", style: { display: "block" },
+    }, defs.map(function (d, i) {
+      return el(d[0], Object.assign({ key: i }, d[1]));
+    }));
+  }
+
+  /* 顶部工具栏的小图标（24×24 线性，跟随 currentColor） */
+  var TOOLBAR_ICON_DEFS = {
+    filter: [
+      ["path", { d: "M4 6h16M7 12h10M10 18h4" }],
+    ],
+    folder: [
+      ["path", { d: "M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2h7A1.5 1.5 0 0 1 19 9.5v8A1.5 1.5 0 0 1 17.5 19h-13A1.5 1.5 0 0 1 3 17.5z" }],
+    ],
+    rss: [
+      ["path", { d: "M4 11a9 9 0 0 1 9 9" }],
+      ["path", { d: "M4 4a16 16 0 0 1 16 16" }],
+      ["circle", { cx: 5.5, cy: 18.5, r: 1.3, fill: "currentColor", stroke: "none" }],
+    ],
+    search: [
+      ["circle", { cx: 11, cy: 11, r: 7 }],
+      ["path", { d: "M16.5 16.5L21 21" }],
+    ],
+    close: [
+      ["path", { d: "M6 6l12 12M18 6L6 18" }],
+    ],
+  };
+
+  function toolbarIcon(name, size) {
+    var defs = TOOLBAR_ICON_DEFS[name] || [];
+    return el("svg", {
+      viewBox: "0 0 24 24", width: size || 14, height: size || 14, fill: "none",
+      stroke: "currentColor", strokeWidth: 1.9, strokeLinecap: "round",
+      strokeLinejoin: "round", "aria-hidden": "true", focusable: "false",
+      style: { display: "block" },
     }, defs.map(function (d, i) {
       return el(d[0], Object.assign({ key: i }, d[1]));
     }));
@@ -537,6 +655,39 @@
     return code || "简体中文";
   }
 
+  /* 小「?」图标：说明文字收起，悬停（移动端点击）时显示气泡。 */
+  function InfoTip(props) {
+    var st = useState(false);
+    var open = st[0], setOpen = st[1];
+    var text = props && props.text ? String(props.text) : "";
+    if (!text) return null;
+    return el("span", {
+      style: S.tipWrap,
+      onMouseEnter: function () { setOpen(true); },
+      onMouseLeave: function () { setOpen(false); },
+    },
+      el("span", {
+        role: "button", tabIndex: 0,
+        "aria-label": (props && props.label) || "说明",
+        "aria-expanded": open ? "true" : "false",
+        style: Object.assign({}, S.tipIcon, open ? S.tipIconOn : null),
+        onClick: function (e) {
+          e.preventDefault(); e.stopPropagation(); setOpen(!open);
+        },
+        onKeyDown: function (e) {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault(); setOpen(!open);
+          } else if (e.key === "Escape") {
+            setOpen(false);
+          }
+        },
+        onFocus: function () { setOpen(true); },
+        onBlur: function () { setOpen(false); },
+      }, "?"),
+      open ? el("span", { role: "tooltip", style: S.tipBubble }, text) : null
+    );
+  }
+
   /* 视图切换：一排三个 icon 的胶囊开关，滑块指示当前视图。
      groupId 维度记忆由调用方负责（见 changeLayout）。 */
   function ViewToggle(props) {
@@ -544,13 +695,16 @@
     for (var i = 0; i < VIEW_MODES.length; i++) {
       if (VIEW_MODES[i][0] === props.value) idx = i;
     }
+    var w = props.compact ? 26 : 34;
+    var h = props.compact ? 22 : 26;
     return el("div", {
       style: S.capsule, role: "group", "aria-label": "视图切换",
     },
       el("span", {
         key: "thumb",
         style: Object.assign({}, S.capsuleThumb, {
-          transform: "translateX(" + (idx * 34) + "px)",
+          width: w, height: h,
+          transform: "translateX(" + (idx * w) + "px)",
         }),
         "aria-hidden": "true",
       }),
@@ -558,7 +712,8 @@
         var on = props.value === m[0];
         return el("button", {
           key: m[0], type: "button",
-          style: Object.assign({}, S.capsuleBtn, on ? S.capsuleBtnOn : null),
+          style: Object.assign({}, S.capsuleBtn, { width: w, height: h },
+            on ? S.capsuleBtnOn : null),
           onClick: function () { props.onChange(m[0]); },
           title: m[1] + "视图" + (on ? "（当前）" : ""),
           "aria-label": m[1] + "视图",
@@ -694,7 +849,7 @@
     } else if (state.error) {
       body = el("span", { style: S.note }, state.error);
     } else if (!state.items.length) {
-      body = el("span", { style: S.note }, "还没有推送接收端（只看展板可以不绑定）。");
+      body = el("span", { style: S.note }, "还没有推送接收端。");
     } else {
       body = el("div", null, state.items.map(function (item) {
         return el("div", {
@@ -721,7 +876,10 @@
     return el("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
       el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
         el("span", { style: { fontSize: 12, fontWeight: 600 } }, "推送接收端"),
-        el("span", { style: S.note }, "只影响推送，不影响展板阅读"),
+        el(InfoTip, {
+          text: "只影响推送，不影响展板阅读。" +
+            "绑定时该订阅已有文章会先标记为已发，不会补推历史；移除最后一个接收端会自动暂停该订阅抓取。",
+        }),
         el("button", {
           style: Object.assign({}, S.btn, { padding: "2px 9px", fontSize: 12 }),
           onClick: load, disabled: state.busy,
@@ -1018,12 +1176,15 @@
               })
             )
           : el("div", null,
-              el("button", {
-                style: Object.assign({}, S.btn, { fontSize: 13 }),
-                onClick: function () { setShowPlayer(true); },
-              }, "▶ 在面板播放视频"),
-              el("div", { style: Object.assign({}, S.note, { marginTop: 4 }) },
-                "使用站方嵌入播放器；无法播放或受地区限制时，点下方「在浏览器打开原文」。")
+              el("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                el("button", {
+                  style: Object.assign({}, S.btn, { fontSize: 13 }),
+                  onClick: function () { setShowPlayer(true); },
+                }, "▶ 在面板播放视频"),
+                el(InfoTip, {
+                  text: "使用站方嵌入播放器；无法播放或受地区限制时，点下方「在浏览器打开原文」。",
+                })
+              )
             )
       ));
     }
@@ -1088,7 +1249,7 @@
             style: Object.assign({}, S.btn, { textDecoration: "none", display: "inline-block" }),
           }, "在浏览器打开原文")
         : null,
-      el("span", { style: S.note }, "快捷键：T 翻译 · N 注解 · J/K 上下篇 · Esc 关闭"),
+      el(InfoTip, { text: "快捷键：T 翻译 · N 注解 · J/K 上下篇 · Esc 关闭", label: "快捷键" }),
       el("button", { style: S.btn, onClick: props.onClose }, "关闭")
     ));
 
@@ -1150,8 +1311,8 @@
     var qState = useState("");
     var query = qState[0], setQuery = qState[1];
 
-    /* 窄屏工具栏：搜索框与「更多操作」默认收起，点开才占一行 */
-    var uiState = useState({ searchOpen: false, moreOpen: false });
+    /* 顶部工具栏浮层：同一时刻只开一个（下拉菜单 / 搜索 / 标记已读确认） */
+    var uiState = useState({ searchOpen: false, menu: null, readAllOpen: false });
     var ui = uiState[0], setUi = uiState[1];
 
     function setUiPart(key, value) {
@@ -1176,9 +1337,22 @@
     }
 
     function toggleScrollRead() {
-      var next = !scrollRead;
+      saveScrollRead(!scrollRead);
+    }
+
+    /* 滚动已读现在跟 profile 走（board_config），localStorage 只做首屏缓存。 */
+    function saveScrollRead(next) {
       setScrollRead(next);
       writeStored("airss.scrollRead", next ? "1" : "0");
+      requestJSON("PUT", API + "/board/settings/reading", { scroll_read: !!next })
+        .then(function () {
+          okMessage(next ? "已开启滚动已读" : "已关闭滚动已读");
+        })
+        .catch(function (e) {
+          setScrollRead(!next);
+          writeStored("airss.scrollRead", !next ? "1" : "0");
+          configMessage("保存阅读设置失败：" + (e && e.message ? e.message : e));
+        });
     }
 
     var itemsState = useState([]);
@@ -1271,6 +1445,10 @@
             setCounts(d.counts || { total: 0, unread: 0, starred: 0, filtered: 0 });
             setGroups(d.groups || []);
             setSubs(d.subscriptions || []);
+            if (d.reading && typeof d.reading.scroll_read === "boolean") {
+              setScrollRead(d.reading.scroll_read);
+              writeStored("airss.scrollRead", d.reading.scroll_read ? "1" : "0");
+            }
           } else if (d.error) {
             configMessage(d.error);
           }
@@ -1410,6 +1588,40 @@
     useEffect(function () { if (tab === "board") loadItems(true); }, [loadItems, tab]);
     useEffect(function () { if (tab === "summary") loadSummary(); }, [tab]);
     useEffect(function () { if (tab === "settings") loadSettings(); }, [tab]);
+    useEffect(function () {
+      if (tab === "board") return;
+      setUi(function (prev) {
+        if (!prev.menu && !prev.searchOpen && !prev.readAllOpen) return prev;
+        return Object.assign({}, prev, { menu: null, searchOpen: false, readAllOpen: false });
+      });
+    }, [tab]);
+    useEffect(function () {
+      if (!ui.menu && !ui.searchOpen && !ui.readAllOpen) return undefined;
+      function closeAll() {
+        setUi(function (prev) {
+          if (!prev.menu && !prev.searchOpen && !prev.readAllOpen) return prev;
+          return Object.assign({}, prev, { menu: null, searchOpen: false, readAllOpen: false });
+        });
+      }
+      function onDown(e) {
+        if (e.target && e.target.closest && e.target.closest("[data-airss-pop]")) return;
+        closeAll();
+      }
+      function onKey(e) { if (e.key === "Escape") closeAll(); }
+      function onScroll(e) {
+        // 菜单自身的滚动不算；页面滚动时浮层会离开触发按钮，直接收起
+        if (e.target && e.target.closest && e.target.closest("[data-airss-pop]")) return;
+        closeAll();
+      }
+      document.addEventListener("mousedown", onDown);
+      document.addEventListener("keydown", onKey);
+      window.addEventListener("scroll", onScroll, true);
+      return function () {
+        document.removeEventListener("mousedown", onDown);
+        document.removeEventListener("keydown", onKey);
+        window.removeEventListener("scroll", onScroll, true);
+      };
+    }, [ui.menu, ui.searchOpen, ui.readAllOpen]);
     useEffect(function () {
       if (tab === "logs") loadAiLogs(false);
     }, [tab, aiLogKind, aiLogQuery]);
@@ -1714,7 +1926,7 @@
       return "订阅 " + subId;
     }
 
-    function onReadAll() {
+    function readAllScopeText() {
       var scope = [];
       if (groupId !== null && groupId !== undefined) {
         scope.push("分组「" + subGroupName(groups, groupId) + "」");
@@ -1727,10 +1939,28 @@
         var viewLabel = { unread: "未读", starred: "收藏", filtered: "已过滤" };
         scope.push(viewLabel[view] || view);
       }
-      var text = "把" +
-        (scope.length ? "当前筛选（" + scope.join("、") + "）" : "全部订阅源") +
-        "下的文章标为已读？\n包含还没加载到屏幕的条目；展板隐藏的订阅不在范围内。";
-      if (!window.confirm(text)) return;
+      return scope.length ? scope.join("、") : "全部订阅源";
+    }
+
+    function scopeUnreadCount() {
+      var i;
+      if (subId !== null && subId !== undefined) {
+        for (i = 0; i < subs.length; i++) {
+          if (subs[i].id === subId) return subs[i].unread || 0;
+        }
+        return 0;
+      }
+      if (groupId !== null && groupId !== undefined) {
+        for (i = 0; i < groups.length; i++) {
+          if (groups[i].id === groupId) return groups[i].unread || 0;
+        }
+        return 0;
+      }
+      return view === "unread" ? counts.unread : 0;
+    }
+
+    function onReadAll() {
+      setUiPart("readAllOpen", false);
       var body = { view: view };
       if (subId !== null && subId !== undefined) body.subscription_id = subId;
       if (groupId !== null && groupId !== undefined) body.group_id = groupId;
@@ -1750,6 +1980,65 @@
     }
 
     function onRefresh() { loadMeta(); loadItems(true); }
+
+    /* ---- 订阅源页：手动更新（面板写请求，gateway 的 scheduler 真正抓取） ---- */
+    var fetchState = useState({ busy: false, msg: "" });
+    var fetchInfo = fetchState[0], setFetchInfo = fetchState[1];
+    var lifeBox = useState(function () { return { alive: true }; })[0];
+    useEffect(function () {
+      lifeBox.alive = true;
+      return function () { lifeBox.alive = false; };
+    }, []);
+
+    function onFetchAll() {
+      if (fetchInfo.busy) return;
+      setFetchInfo({ busy: true, msg: "已提交，等待 gateway 抓取…" });
+      postJSON(API + "/board/fetch-now")
+        .then(function (d) {
+          if (!d || !d.ok) {
+            throw new Error((d && (d.error || d.detail)) || "提交失败");
+          }
+          var requestedAt = d.requested_at || "";
+          var tries = 0;
+          function poll() {
+            if (!lifeBox.alive) return;
+            if (tries++ >= 20) {
+              setFetchInfo({ busy: false, msg: "已提交，gateway 会在下一轮抓取" });
+              return;
+            }
+            setTimeout(function () {
+              if (!lifeBox.alive) return;
+              fetchJSON(API + "/board/fetch-status")
+                .then(function (s) {
+                  if (!lifeBox.alive) return;
+                  var mine = s && (!requestedAt || s.requested_at === requestedAt);
+                  if (mine && s.state === "done") {
+                    okMessage("抓取完成：新增 " + (s.new_articles || 0) + " 篇" +
+                      (s.failed ? "，失败 " + s.failed + " 个" : ""));
+                    setFetchInfo({ busy: false, msg: "" });
+                    refreshConfig();
+                    return;
+                  }
+                  if (mine && s.state === "error") {
+                    configMessage("抓取失败：" + (s.error || "未知错误"));
+                    setFetchInfo({ busy: false, msg: "" });
+                    return;
+                  }
+                  if (s && s.state === "running") {
+                    setFetchInfo({ busy: true, msg: "正在抓取全部订阅源…" });
+                  }
+                  poll();
+                })
+                .catch(function () { poll(); });
+            }, 3000);
+          }
+          poll();
+        })
+        .catch(function (e) {
+          configMessage("提交抓取失败：" + (e && e.message ? e.message : e));
+          setFetchInfo({ busy: false, msg: "" });
+        });
+    }
 
     /* 展板可能滚在某个祖先容器里，也可能滚在窗口上：两层都归零。 */
     function scrollBoardToTop() {
@@ -1988,6 +2277,10 @@
 
     function setDraftField(key, value) {
       setDraft(function (prev) { return Object.assign({}, prev, { [key]: value }); });
+    }
+
+    function setNewDraftField(key, value) {
+      setNewDraft(function (prev) { return Object.assign({}, prev, { [key]: value }); });
     }
 
     function subPayload(d) {
@@ -2309,66 +2602,141 @@
 
     /* ---- 展板页 ---- */
     function renderBoardTab() {
-      var viewCapsule = el(ViewToggle, { value: layout, onChange: changeLayout });
+      var viewCapsule = el(ViewToggle, {
+        value: layout, onChange: changeLayout, compact: isMobile,
+      });
 
-      /* 标题行：视图开关固定在右上角，不单独占一整行 */
-      var header = el("div", { style: S.header },
-        el("span", { style: S.title }, "RSS 展板"),
-        counts.unread > 0 ? el("span", { style: S.unreadBadge }, "未读 " + counts.unread) : null,
-        isMobile ? null
-          : el("span", { style: { fontSize: 12, opacity: 0.6 } }, "共 " + counts.total + " 篇"),
-        el("span", {
-          style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 },
+      function toggleMenu(key, e) {
+        var rect = e.currentTarget.getBoundingClientRect();
+        setUi(function (prev) {
+          var next = Object.assign({}, prev);
+          if (prev.menu === key) {
+            next.menu = null;
+          } else {
+            next.menu = key;
+            next.searchOpen = false;
+            next.menuTop = Math.round(rect.bottom + 6);
+          }
+          return next;
+        });
+      }
+
+      function menuItem(key, label, count, selected, onPick, title) {
+        return el("button", {
+          key: key, type: "button", role: "option",
+          "aria-selected": selected ? "true" : "false",
+          title: title || "",
+          style: Object.assign({}, S.ddMenuItem, selected ? S.ddMenuItemOn : null),
+          onClick: function () {
+            setUiPart("menu", null);
+            onPick();
+          },
         },
-          viewCapsule,
-          isMobile ? el("button", {
+          el("span", {
+            style: {
+              display: "inline-flex", width: 14, flexShrink: 0,
+              opacity: selected ? 1 : 0,
+            },
+          }, articleIcon("check", { size: 13 })),
+          el("span", {
+            style: {
+              flex: 1, minWidth: 0, overflow: "hidden",
+              textOverflow: "ellipsis", whiteSpace: "nowrap",
+            },
+          }, label),
+          (count === null || count === undefined || count === "") ? null
+            : el("span", { style: S.ddCount }, count)
+        );
+      }
+
+      function menuStyle(right) {
+        if (isMobile) {
+          // 窄屏：菜单铺满宽度，用 fixed 避开任何祖先容器的裁剪
+          return {
+            position: "fixed", top: ui.menuTop || 0, left: 10, right: 10,
+            minWidth: 0, maxWidth: "none", maxHeight: "60vh",
+          };
+        }
+        return right ? { left: "auto", right: 0 } : null;
+      }
+
+      function dropdown(key, iconName, label, nodes, opts) {
+        opts = opts || {};
+        var open = ui.menu === key;
+        return el("div", {
+          key: key,
+          style: Object.assign({}, S.dd,
+            isMobile
+              ? { maxWidth: 140, flexShrink: 0 }
+              : { maxWidth: 220 }),
+          "data-airss-pop": "1",
+        },
+          el("button", {
             type: "button",
-            style: Object.assign({}, S.iconBtn, ui.moreOpen ? S.iconBtnOn : null),
-            title: "排序、滚动已读、标记已读、刷新",
-            "aria-label": "更多操作",
-            "aria-expanded": ui.moreOpen ? "true" : "false",
-            onClick: function () { setUiPart("moreOpen", !ui.moreOpen); },
-          }, el("span", { style: { fontSize: 18, lineHeight: 1 } }, "⋯")) : null
-        )
-      );
+            style: Object.assign({}, S.ddTrigger,
+              isMobile ? { padding: "4px 6px", fontSize: 11, gap: 4 } : null,
+              opts.plain ? { borderColor: "transparent", padding: "4px 8px", fontSize: 12.5 } : null,
+              open ? S.ddTriggerOn : null),
+            title: opts.title || label,
+            "aria-haspopup": "listbox",
+            "aria-expanded": open ? "true" : "false",
+            onClick: function (e) { toggleMenu(key, e); },
+          },
+            (isMobile || !iconName) ? null
+              : el("span", { style: S.ddIcon }, toolbarIcon(iconName, 13)),
+            el("span", { style: S.ddLabel }, label),
+            el("span", { style: S.ddChev }, articleIcon("chevron", { size: 10 }))
+          ),
+          open ? el("div", {
+            style: Object.assign({}, S.ddMenu, menuStyle(opts.right)),
+            role: "listbox",
+          }, nodes) : null
+        );
+      }
+
+      var sortMenu = [["newest", "最新优先"], ["oldest", "最早优先"]].map(function (sd) {
+        return menuItem("o-" + sd[0], sd[1], null, sort === sd[0], function () {
+          setSort(sd[0]);
+          writeStored("airss.sort", sd[0]);
+        });
+      });
 
       var viewDefs = [
-        ["unread", "未读"],
-        ["all", "全部"],
-        ["starred", "收藏" + (counts.starred ? " " + counts.starred : "")],
-        ["filtered", "已过滤" + (counts.filtered ? " " + counts.filtered : "")],
+        ["unread", "未读", counts.unread],
+        ["all", "全部", counts.total],
+        ["starred", "收藏", counts.starred],
+        ["filtered", "已过滤", counts.filtered],
       ];
-      var chipGroupStyle = isMobile
-        ? S.chipScroll
-        : { display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" };
-      var chipExtra = isMobile ? { flexShrink: 0 } : null;
-      var viewChips = el("div", { style: chipGroupStyle },
-        viewDefs.map(function (vd) {
-          return el("button", {
-            key: vd[0],
-            style: Object.assign({}, S.chip, chipExtra, view === vd[0] ? S.chipOn : null),
-            onClick: function () { setView(vd[0]); },
-          }, vd[1]);
-        })
-      );
+      var viewLabel = "未读";
+      var viewMenu = viewDefs.map(function (vd) {
+        if (vd[0] === view) viewLabel = vd[1];
+        return menuItem("v-" + vd[0], vd[1], vd[2], view === vd[0], function () {
+          setView(vd[0]);
+        });
+      });
+      // 窄屏放不下独立的排序按钮，排序并进第一个下拉，省一行也省一个按钮
+      if (isMobile) {
+        viewMenu.push(el("div", {
+          key: "sort-head",
+          style: Object.assign({}, S.ddMenuHead, {
+            marginTop: 4, paddingTop: 8,
+            borderTop: "1px solid rgba(127,127,127,.28)",
+          }),
+        }, "排序"));
+        viewMenu = viewMenu.concat(sortMenu);
+      }
 
-      var groupChips = el("div", { style: chipGroupStyle },
-        [el("button", {
-          key: "all",
-          style: Object.assign({}, S.chip, chipExtra, groupId === null ? S.chipOn : null),
-          title: "聚合视图：不含被设为「不在全部分组」的分组",
-          onClick: function () { setGroupId(null); setSubId(null); },
-        }, "全部分组")].concat(groups.map(function (g) {
-          return el("button", {
-            key: g.id,
-            style: Object.assign({}, S.chip, chipExtra, groupId === g.id ? S.chipOn : null),
-            title: g.in_all === false
-              ? "该分组不在「全部分组」中显示，点此单独查看"
-              : "",
-            onClick: function () { setGroupId(g.id); setSubId(null); },
-          }, g.name + (g.unread ? " · " + g.unread : ""));
-        }))
-      );
+      var groupLabel = (groupId === null || groupId === undefined)
+        ? "全部分组" : subGroupName(groups, groupId);
+      var groupMenu = [menuItem("g-all", "全部分组", null, groupId === null, function () {
+        setGroupId(null);
+        setSubId(null);
+      }, "聚合视图：不含被设为「不在全部分组」的分组")].concat(groups.map(function (g) {
+        return menuItem("g-" + g.id, g.name, g.unread || null, groupId === g.id, function () {
+          setGroupId(g.id);
+          setSubId(null);
+        }, g.in_all === false ? "该分组不在「全部分组」中显示，点此单独查看" : "");
+      }));
 
       // 订阅源下拉按分组归类，和「订阅源」页的分组展示保持一致
       var groupById = {};
@@ -2381,117 +2749,173 @@
         // 隐藏的订阅不出现在选择器里，除非当前正选中它
         return s.visible_in_panel !== false || subId === s.id;
       });
-      var groupedSubOptions = [el("option", { key: "all", value: "" }, "全部订阅源")];
+      var subMenu = [menuItem("s-all", "全部订阅源", null, subId === null, function () {
+        setSubId(null);
+      })];
       var seenGroup = {};
       groups.forEach(function (g) {
         var members = visibleSubs.filter(function (s) { return s.group_id === g.id; });
         if (!members.length) return;
         seenGroup[g.id] = true;
-        groupedSubOptions.push(el("optgroup", { key: "g" + g.id, label: g.name },
-          members.map(function (s) {
-            return el("option", { key: s.id, value: String(s.id) }, s.name);
-          })));
+        subMenu.push(el("div", { key: "sh-" + g.id, style: S.ddMenuHead }, g.name));
+        members.forEach(function (s) {
+          subMenu.push(menuItem("s-" + s.id, s.name, s.unread || null, subId === s.id, function () {
+            setSubId(s.id);
+          }));
+        });
       });
       var orphans = visibleSubs.filter(function (s) { return !seenGroup[s.group_id]; });
       if (orphans.length) {
-        groupedSubOptions.push(el("optgroup", { key: "g-orphan", label: "其他分组" },
-          orphans.map(function (s) {
-            return el("option", { key: s.id, value: String(s.id) }, s.name);
-          })));
+        subMenu.push(el("div", { key: "sh-orphan", style: S.ddMenuHead }, "其他分组"));
+        orphans.forEach(function (s) {
+          subMenu.push(menuItem("s-" + s.id, s.name, s.unread || null, subId === s.id, function () {
+            setSubId(s.id);
+          }));
+        });
       }
 
-      var subSelect = el("select", {
-        value: subId === null ? "" : String(subId),
-        onChange: function (e) { setSubId(e.target.value === "" ? null : Number(e.target.value)); },
-        style: isMobile
-          ? { padding: "5px 8px", borderRadius: 8, fontSize: 13, flex: 1, minWidth: 0 }
-          : { padding: "5px 8px", borderRadius: 8, fontSize: 13, maxWidth: 240 },
-      }, groupedSubOptions);
+      var subLabel = (subId === null || subId === undefined) ? "全部订阅源" : currentSubName();
 
-      var sortSelect = el("select", {
-        value: sort,
-        onChange: function (e) {
-          setSort(e.target.value);
-          writeStored("airss.sort", e.target.value);
-        },
-        style: S.smallSelect,
-        title: "排序方式",
+      var sortNode = isMobile
+        ? null
+        : dropdown("sort", null, sort === "newest" ? "最新优先" : "最早优先", sortMenu, {
+            title: "排序方式", right: true, plain: true,
+          });
+
+      var searchNode = el("span", {
+        "data-airss-pop": "1",
+        style: { display: "inline-flex", flexShrink: 0 },
       },
-        el("option", { key: "newest", value: "newest" }, "最新优先"),
-        el("option", { key: "oldest", value: "oldest" }, "最早优先")
+        el("button", {
+          type: "button",
+          style: Object.assign({}, S.iconBtn, (ui.searchOpen || query) ? S.iconBtnOn : null),
+          title: query ? "搜索：" + query : "搜索标题 / 作者",
+          "aria-label": "搜索",
+          "aria-expanded": ui.searchOpen ? "true" : "false",
+          onClick: function () {
+            setUi(function (prev) {
+              return Object.assign({}, prev, {
+                menu: null, searchOpen: !prev.searchOpen,
+              });
+            });
+          },
+        }, toolbarIcon("search", 14))
       );
 
-      var scrollReadBtn = el("button", {
-        style: Object.assign({}, S.btn, scrollRead ? S.chipOn : null),
-        onClick: toggleScrollRead,
-        title: "阅读时自动把滚出屏幕顶部的文章标为已读",
-      }, scrollRead ? "滚动已读 · 开" : "滚动已读 · 关");
-
-      var toolbar;
-      if (isMobile) {
-        /* 窄屏：筛选/分组各一行横向滚动；订阅源 + 搜索 + 更多操作一行 */
-        toolbar = el("div", null,
-          viewChips,
-          groupChips,
-          el("div", { style: S.toolbar },
-            subSelect,
-            el("button", {
-              type: "button",
-              style: Object.assign({}, S.iconBtn, (ui.searchOpen || query) ? S.iconBtnOn : null),
-              title: "搜索标题/作者",
-              "aria-label": "搜索",
-              "aria-expanded": ui.searchOpen ? "true" : "false",
-              onClick: function () { setUiPart("searchOpen", !ui.searchOpen); },
-            }, el("span", { style: { fontSize: 14, lineHeight: 1 } }, "🔍"))
-          ),
-          ui.searchOpen ? el("div", { style: S.toolbar },
-            el("input", {
-              value: qInput, placeholder: "搜索标题/作者",
-              autoFocus: true,
-              onChange: function (e) { setQInput(e.target.value); },
-              onKeyDown: function (e) { if (e.key === "Enter") setQuery(qInput); },
-              style: Object.assign({}, S.input, { flex: 1, minWidth: 0 }),
-            }),
-            el("button", { style: S.btn, onClick: function () { setQuery(qInput); } }, "搜索"),
-            (query || qInput) ? el("button", {
-              style: S.btn,
-              onClick: function () { setQInput(""); setQuery(""); },
-            }, "清除") : null
-          ) : null,
-          ui.moreOpen ? el("div", { style: S.menuBox },
-            el("span", { style: Object.assign({}, S.note, { alignSelf: "center" }) }, "排序"),
-            sortSelect,
-            scrollReadBtn,
-            el("button", {
-              style: S.btn,
-              onClick: function () { setUiPart("moreOpen", false); onReadAll(); },
-            }, "标记当前筛选为已读"),
-            el("button", {
-              style: S.btn,
-              onClick: function () { setUiPart("moreOpen", false); onRefresh(); },
-            }, "刷新")
-          ) : null
-        );
-      } else {
-        toolbar = el("div", null,
-          el("div", { style: S.toolbar }, viewChips, groupChips),
-          el("div", { style: S.toolbar },
-            subSelect,
-            el("input", {
-              value: qInput, placeholder: "搜索标题/作者，回车确认",
-              onChange: function (e) { setQInput(e.target.value); },
-              onKeyDown: function (e) { if (e.key === "Enter") setQuery(qInput); },
-              style: Object.assign({}, S.input, { width: 190 }),
-            }),
-            el("button", { style: S.btn, onClick: function () { setQuery(qInput); } }, "搜索"),
-            sortSelect,
-            scrollReadBtn,
-            el("button", { style: S.btn, onClick: onReadAll }, "标记当前筛选为已读"),
-            el("button", { style: S.btn, onClick: onRefresh }, "刷新")
-          )
-        );
+      function clearSearch() {
+        setQInput("");
+        setQuery("");
       }
 
+      var searchPop = ui.searchOpen ? el("div", {
+        style: Object.assign({}, S.searchPop,
+          isMobile ? { left: 0, right: 0, width: "auto", maxWidth: "none" } : null),
+        "data-airss-pop": "1",
+      },
+        el("div", { style: S.searchField },
+          el("span", {
+            style: { display: "inline-flex", opacity: 0.5, flexShrink: 0 },
+          }, toolbarIcon("search", 13)),
+          el("input", {
+            value: qInput,
+            autoFocus: true,
+            placeholder: "搜索标题 / 作者",
+            "aria-label": "搜索标题或作者",
+            onChange: function (e) { setQInput(e.target.value); },
+            onKeyDown: function (e) {
+              if (e.key === "Enter") {
+                setQuery(qInput);
+                setUiPart("searchOpen", false);
+              } else if (e.key === "Escape") {
+                setUiPart("searchOpen", false);
+              }
+            },
+            style: S.searchInput,
+          }),
+          (query || qInput) ? el("button", {
+            type: "button",
+            style: {
+              display: "inline-flex", padding: 0, border: 0, background: "transparent",
+              color: "inherit", opacity: 0.6, cursor: "pointer", flexShrink: 0,
+            },
+            title: "清除输入",
+            onClick: clearSearch,
+          }, toolbarIcon("close", 12)) : null
+        ),
+        el("div", { style: S.searchHint },
+          el("span", null, "Enter 搜索 · Esc 关闭"),
+          query ? el("button", {
+            type: "button",
+            style: Object.assign({}, S.linkBtn, { marginLeft: "auto" }),
+            onClick: clearSearch,
+          }, "清除筛选") : null
+        )
+      ) : null;
+
+      var toolbar = el("div", {
+        style: Object.assign({}, S.toolbarRow,
+          isMobile ? {
+            gap: 3, flexWrap: "nowrap", overflowX: "auto",
+            WebkitOverflowScrolling: "touch",
+          } : null),
+      },
+        dropdown("view", "filter", viewLabel, viewMenu, {
+          title: (isMobile ? "筛选与排序：" : "筛选：") + viewLabel,
+        }),
+        dropdown("group", "folder", groupLabel, groupMenu, { title: "分组：" + groupLabel }),
+        dropdown("sub", "rss", subLabel, subMenu, { title: "订阅源：" + subLabel }),
+        searchNode,
+        isMobile ? null : el("span", { style: { flex: 1, minWidth: 4 } }),
+        sortNode,
+        viewCapsule
+      );
+
+      var toolbarWrap = el("div", { style: S.toolbarWrap }, toolbar, searchPop);
+
+      var readCount = view === "unread" ? scopeUnreadCount() : 0;
+      var readScope = readAllScopeText();
+      var fab = el("div", {
+        style: Object.assign({}, S.fabWrap, isMobile ? { right: 14, bottom: 14 } : null),
+        "data-airss-pop": "1",
+      },
+        ui.readAllOpen ? el("div", { style: S.fabPanel },
+          el("div", { style: { fontWeight: 700, marginBottom: 4 } }, "标记为已读"),
+          el("div", { style: { opacity: 0.7, lineHeight: 1.55 } },
+            "当前筛选：" + readScope +
+            (readCount ? "，共 " + readCount + " 篇" : "") +
+            "。含还没滚动加载的条目。"),
+          el("div", {
+            style: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 },
+          },
+            el("button", {
+              style: S.btn,
+              onClick: function () { setUiPart("readAllOpen", false); },
+            }, "取消"),
+            el("button", {
+              style: Object.assign({}, S.btn, S.fabConfirm),
+              onClick: onReadAll,
+            }, "标为已读")
+          )
+        ) : null,
+        el("button", {
+          type: "button",
+          style: Object.assign({}, S.fab, isMobile ? { height: 44, fontSize: 12.5 } : null),
+          title: "把当前筛选下的文章标为已读",
+          "aria-expanded": ui.readAllOpen ? "true" : "false",
+          onClick: function () {
+            setUi(function (prev) {
+              return Object.assign({}, prev, {
+                menu: null, searchOpen: false,
+                readAllOpen: !prev.readAllOpen,
+              });
+            });
+          },
+        },
+          articleIcon("check", { size: 15 }),
+          el("span", null, "标记已读"),
+          readCount ? el("span", { style: S.fabCount }, readCount) : null
+        )
+      );
       var main;
       if (available === false) {
         main = el("div", { style: S.empty },
@@ -2526,16 +2950,13 @@
       }
 
       return el("div", null,
-        header, toolbar, main,
+        toolbarWrap, main,
         el("div", { id: "airss-sentinel", style: { height: 8 } }),
-        items.length > 0
+        items.length > 0 && autoReadCount
           ? el("div", { style: Object.assign({}, S.note, { textAlign: "center", padding: "6px 0 14px" }) },
-              scrollRead
-                ? "滚出屏幕顶部的文章会自动标已读（可在上方关闭）" +
-                  (autoReadCount ? " · 本次已自动标 " + autoReadCount + " 篇" : "") +
-                  "；快捷键 J/K 上下篇，打开文章后 T 翻译、N 注解"
-                : "自动已读已关闭，打开文章仍会标为已读；快捷键 J/K 上下篇，T 翻译，N 注解")
+              "本次已自动标 " + autoReadCount + " 篇已读")
           : null,
+        fab,
         renderOverlay()
       );
     }
@@ -2568,6 +2989,8 @@
     }
 
     function renderSubEditor(sub, d, isNew) {
+      // 新增表单写 newDraft，编辑表单写 draft；两者共用这套输入控件。
+      var setField = isNew ? setNewDraftField : setDraftField;
       return el("div", {
         key: isNew ? "new-sub-editor" : "sub-editor-" + (sub && sub.id),
         style: Object.assign({}, S.subRow, {
@@ -2578,42 +3001,40 @@
         el("div", { style: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" } },
           el("span", { style: { fontWeight: 700, fontSize: 14 } },
             isNew ? "添加订阅" : "编辑订阅 · " + (sub.name || sub.id)),
-          el("span", { style: S.note },
-            isNew ? "常用项在这一屏，AI 过滤与图片在「高级设置」" : "ID " + sub.id)
+          !isNew ? el("span", { style: S.note }, "ID " + sub.id) : null
         ),
         el("div", { style: S.formGrid },
           field("RSS URL", el("input", {
             style: S.input, type: "text", value: d.url,
             placeholder: "https://example.com/feed.xml",
-            onChange: function (e) { setDraftField("url", e.target.value); },
+            onChange: function (e) { setField("url", e.target.value); },
           }), true),
           field("名称", el("input", {
             style: S.input, type: "text", value: d.name,
-            onChange: function (e) { setDraftField("name", e.target.value); },
+            onChange: function (e) { setField("name", e.target.value); },
           })),
           field("所属分组", el("select", {
             style: S.input, value: String(d.source_group_id || 1),
-            onChange: function (e) { setDraftField("source_group_id", e.target.value); },
+            onChange: function (e) { setField("source_group_id", e.target.value); },
           }, groupOptions(Number(d.source_group_id || 1)))),
           field("抓取间隔（分钟）", el("input", {
             style: S.input, type: "number", min: 1, max: 10080, value: d.interval,
-            onChange: function (e) { setDraftField("interval", e.target.value); },
+            onChange: function (e) { setField("interval", e.target.value); },
           }))
         ),
         el("div", { style: { display: "flex", gap: 14, flexWrap: "wrap" } },
           check("在展板显示", d.visible_in_panel !== false, function (e) {
-            setDraftField("visible_in_panel", e.target.checked);
+            setField("visible_in_panel", e.target.checked);
           }),
           check("启用总结聚合", d.ai_summary_enabled, function (e) {
-            setDraftField("ai_summary_enabled", e.target.checked);
+            setField("ai_summary_enabled", e.target.checked);
           }),
           check("暂停抓取", d.stop, function (e) {
-            setDraftField("stop", e.target.checked);
+            setField("stop", e.target.checked);
           })
         ),
         isNew
-          ? el("div", { style: S.note },
-              "保存后可在「编辑」里绑定推送接收端；只有绑定了接收端才会启用推送。")
+          ? null
           : el(SubscriberManager, {
               subscriptionId: sub.id,
               onChanged: function () { refreshConfig(); },
@@ -2629,26 +3050,26 @@
               field("黑名单关键词", el("input", {
                 style: S.input, type: "text", value: d.black_keyword,
                 placeholder: "与插件 black_keyword 一致，可留空",
-                onChange: function (e) { setDraftField("black_keyword", e.target.value); },
+                onChange: function (e) { setField("black_keyword", e.target.value); },
               })),
               field("内容移除正则", el("input", {
                 style: S.input, type: "text", value: d.content_to_remove,
                 placeholder: "content_to_remove，可留空",
-                onChange: function (e) { setDraftField("content_to_remove", e.target.value); },
+                onChange: function (e) { setField("content_to_remove", e.target.value); },
               })),
               field("最大图片数（0 = 不限）", el("input", {
                 style: S.input, type: "number", min: 0, value: d.max_image_number,
-                onChange: function (e) { setDraftField("max_image_number", e.target.value); },
+                onChange: function (e) { setField("max_image_number", e.target.value); },
               })),
               field("Cookies", el("textarea", {
                 style: Object.assign({}, S.textarea, { minHeight: 56, fontFamily: "monospace" }),
                 value: d.cookies, placeholder: "cookies，可留空",
-                onChange: function (e) { setDraftField("cookies", e.target.value); },
+                onChange: function (e) { setField("cookies", e.target.value); },
               }), true)
             ),
             el("div", { style: { display: "flex", gap: 14, flexWrap: "wrap" } },
               check("抓取走代理", d.enable_proxy, function (e) {
-                setDraftField("enable_proxy", e.target.checked);
+                setField("enable_proxy", e.target.checked);
               })
             ),
             el("div", {
@@ -2657,24 +3078,27 @@
                 padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8,
               },
             },
-              el("div", { style: { fontWeight: 600, fontSize: 13 } }, "AI 主题去重过滤"),
-              el("div", { style: S.note },
-                "开启后，抓取到的新文章会与该分组内的已抓文章比较，标题重复（同一事件/同一新闻）的标记为已过滤。" +
-                "模型与参考数量默认取「设置」页的全局配置；这里可为本订阅源单独指定提示词与参考文章数。"),
+              el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 } },
+                "AI 主题去重过滤",
+                el(InfoTip, {
+                  text: "开启后，抓取到的新文章会与该分组内的已抓文章比较，标题重复（同一事件/同一新闻）的标记为已过滤。" +
+                    "模型与参考数量默认取「设置」页的全局配置；这里可为本订阅源单独指定提示词与参考文章数。",
+                })
+              ),
               check("为本订阅源启用 AI 过滤", d.ai_filter_enabled, function (e) {
-                setDraftField("ai_filter_enabled", e.target.checked);
+                setField("ai_filter_enabled", e.target.checked);
               }),
               el("div", { style: S.formGrid },
                 field("参考文章数量（0 = 用全局默认）", el("input", {
                   style: S.input, type: "number", min: 0, max: 1000,
                   value: d.ai_filter_ref_count,
-                  onChange: function (e) { setDraftField("ai_filter_ref_count", e.target.value); },
+                  onChange: function (e) { setField("ai_filter_ref_count", e.target.value); },
                 })),
                 field("个性化过滤提示词（可留空）", el("textarea", {
                   style: Object.assign({}, S.textarea, { minHeight: 60 }),
                   value: d.ai_filter_prompt,
                   placeholder: "留空使用全局过滤规则；填写后追加为本订阅源的额外要求",
-                  onChange: function (e) { setDraftField("ai_filter_prompt", e.target.value); },
+                  onChange: function (e) { setField("ai_filter_prompt", e.target.value); },
                 }), true)
               )
             ),
@@ -2799,11 +3223,24 @@
       var header = el("div", { style: Object.assign({}, S.header, { marginBottom: 4 }) },
         el("span", { style: S.title }, "订阅源设置"),
         el("span", { style: S.note }, "共 " + subs.length + " 个 · 抓取中 " + running + " · 总结聚合 " + summaryOn),
+        el(InfoTip, {
+          text: "字段与插件 rss_subscription / rss_group 读写同一张 airss 数据库表。" +
+            "按钮即状态：抓取 · 开 = 正在抓取与推送，总结 · 开 = 文章进分组定时总结。" +
+            "分组右侧可直接重命名或删除（删除仅限空分组，与 /rssgroup 命令一致）；" +
+            "点「设置」可控制它是否出现在展板的「全部分组」里。" +
+            "AI 主题去重过滤在订阅的「高级设置」里开关，模型与参考文章数在「设置」页统一配置；" +
+            "排期与提示词在「总结」页配置；总结模型在 Hermes 辅助模型 airss_summary 配置；翻译语言、自动翻译与翻译模型在「设置」页配置。",
+        }),
         el("button", { style: S.btn, onClick: beginAdd }, "添加订阅"),
         el("button", { style: S.btn, onClick: beginAddGroup }, "添加分组"),
         el("button", { style: S.btn, onClick: importOpmlFile, disabled: saveBusy }, "导入 OPML"),
         el("button", { style: S.btn, onClick: exportOpml, disabled: saveBusy }, "导出 OPML"),
-        el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
+        el("button", {
+          style: S.btn, onClick: onFetchAll, disabled: fetchInfo.busy,
+          title: "请求 gateway 立即抓取全部未暂停的订阅源",
+        }, fetchInfo.busy ? "抓取中…" : "更新全部"),
+        el("button", { style: S.btn, onClick: refreshConfig }, "重新加载"),
+        fetchInfo.msg ? el("span", { style: S.note }, fetchInfo.msg) : null
       );
 
       // 按分组归类；没有订阅的分组也显示，方便挑分组添加
@@ -2832,13 +3269,6 @@
 
       return el("div", null,
         header,
-        el("div", { style: Object.assign({}, S.note, { marginBottom: 10 }) },
-          "字段与插件 rss_subscription / rss_group 读写同一张 airss 数据库表。" +
-          "按钮即状态：抓取 · 开 = 正在抓取与推送，总结 · 开 = 文章进分组定时总结。" +
-          "分组右侧可直接重命名或删除（删除仅限空分组，与 /rssgroup 命令一致）；" +
-          "点「设置」可控制它是否出现在展板的「全部分组」里。" +
-          "AI 主题去重过滤在订阅的「高级设置」里开关，模型与参考文章数在「设置」页统一配置；" +
-          "排期与提示词在「总结」页配置；总结模型在 Hermes 辅助模型 airss_summary 配置；翻译语言、自动翻译与翻译模型在「设置」页配置。"),
         adding ? el("div", { style: { marginBottom: 12 } },
           renderSubEditor(null, newDraft, true)) : null,
         groupAdd ? el("div", { style: Object.assign({}, S.groupCard, { marginBottom: 12 }) },
@@ -2887,11 +3317,10 @@
                     onClick: function () { onToggleGroupInAll(g); },
                     title: "控制该分组是否出现在展板的「全部分组」视图",
                   }, g.in_all ? "全部分组 · 显示" : "全部分组 · 隐藏"),
-                  el("span", { style: S.note },
-                    g.in_all
-                      ? "该分组的文章会出现在「全部分组」视图和全局计数里。"
-                      : "只在选中「" + g.name + "」时显示；「全部分组」视图和全局未读计数不含该分组。"),
-                  el("span", { style: S.note }, "排期与提示词在「总结」页。")
+                  el(InfoTip, {
+                    text: "显示：该分组的文章会出现在「全部分组」视图和全局计数里；" +
+                      "隐藏：只在选中该分组时显示，「全部分组」视图和全局未读计数不含它。",
+                  })
                 ) : null,
               }, g.items.length
                 ? g.items.map(renderSubRow)
@@ -3085,10 +3514,13 @@
       }
 
       return el("div", { style: S.groupCard },
-        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "翻译设置"),
-        el("div", { style: S.note },
-          "全局生效：文章详情页默认翻译成该语言；开启自动翻译后，打开文章即自动翻译。" +
-          "翻译模型只覆盖模型名，provider / baseurl / apikey 仍由 Hermes 宿主决定；留空 = 跟随宿主默认。"),
+        el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+          "翻译设置",
+          el(InfoTip, {
+            text: "全局生效：文章详情页默认翻译成该语言；开启自动翻译后，打开文章即自动翻译。" +
+              "翻译模型只覆盖模型名，provider / baseurl / apikey 仍由 Hermes 宿主决定；留空 = 跟随宿主默认。",
+          })
+        ),
         el("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
           el("span", { style: S.label }, "目标语言"),
           el("select", {
@@ -3153,13 +3585,16 @@
         " · 思考 " + (route.reasoning_effort || "low");
 
       return el("div", { style: S.groupCard },
-        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "AI 主题去重过滤"),
-        el("div", { style: S.note },
-          "订阅源在「订阅源 · 高级设置」里开启过滤后生效。" +
-          "模型、provider、思考等级统一由 Hermes「设置 → 辅助模型」的 airss_filter 决定（这里是只读状态）；" +
-          "本卡片只保留过滤自身的参数：参考文章只取同分组、不跨组；" +
-          "每次请求一起判断「每批文章数」篇（0 = 全部一次），同批文章互不作为参考。" +
-          "把 airss_filter 的 provider 设为 typesafe-jev 即走 Jev 决策模型，凭据复用 jev-approvals。"),
+        el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+          "AI 主题去重过滤",
+          el(InfoTip, {
+            text: "订阅源在「订阅源 · 高级设置」里开启过滤后生效。" +
+              "模型、provider、思考等级统一由 Hermes「设置 → 辅助模型」的 airss_filter 决定（这里是只读状态）；" +
+              "本卡片只保留过滤自身的参数：参考文章只取同分组、不跨组；" +
+              "每次请求一起判断「每批文章数」篇（0 = 全部一次），同批文章互不作为参考。" +
+              "把 airss_filter 的 provider 设为 typesafe-jev 即走 Jev 决策模型，凭据复用 jev-approvals。",
+          })
+        ),
         el("div", { style: Object.assign({}, S.note, { fontFamily: "monospace", fontSize: 12 }) }, routeText),
         el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
           el("input", {
@@ -3184,8 +3619,10 @@
           el("span", { style: Object.assign({}, S.note, { alignSelf: "center" }) }, "每批文章数（0=不限）")
         ),
         el("div", null,
-          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
-            "全局过滤提示词（留空使用内置默认；订阅源个性化提示词会追加在后面）"),
+          el("div", { style: Object.assign({}, S.note, { marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }) },
+            "全局过滤提示词",
+            el(InfoTip, { text: "留空使用内置默认；订阅源个性化提示词会追加在后面。" })
+          ),
           el("textarea", {
             style: Object.assign({}, S.textarea, { minHeight: 80 }),
             value: t.prompt,
@@ -3241,12 +3678,15 @@
       }
 
       return el("div", { style: S.groupCard },
-        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "文章清理"),
-        el("div", { style: S.note },
-          "每天 03:00 清理，按「抓取时间」计算，不看文章发布时间——" +
-          "新抓到的旧视频/旧文章不会因为发布时间早而被立刻删掉。" +
-          "两个条件同时满足才会删除：超过保留天数，且该订阅源内更新的文章数已达到「至少保留篇数」。" +
-          "保留篇数内的文章永远不删，可作为 AI 去重的参考。"),
+        el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+          "文章清理",
+          el(InfoTip, {
+            text: "每天 03:00 清理，按「抓取时间」计算，不看文章发布时间——" +
+              "新抓到的旧视频/旧文章不会因为发布时间早而被立刻删掉。" +
+              "两个条件同时满足才会删除：超过保留天数，且该订阅源内更新的文章数已达到「至少保留篇数」。" +
+              "保留篇数内的文章永远不删，可作为 AI 去重的参考。",
+          })
+        ),
         el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
           el("span", { style: S.label }, "保留天数"),
           el("input", {
@@ -3336,7 +3776,11 @@
 
       var header = el("div", { style: S.header },
         el("span", { style: S.title }, "AI 日志"),
-        el("span", { style: S.note }, "共 " + aiLogTotal + " 条 · 每次真实请求一行"),
+        el("span", { style: S.note }, "共 " + aiLogTotal + " 条"),
+        el(InfoTip, {
+          text: "记录真实的 AI 总结与主题过滤请求（含失败），每次真实请求一行，只记请求内容，不记 API Key 与请求头。" +
+            "日志保存在本地面板库，默认保留最近 7 天 / 500 条，可在「设置」页调整或关闭。",
+        }),
         el("button", { style: S.btn, onClick: function () { loadAiLogs(false); } }, "刷新"),
         el("button", { style: S.dangerBtn, onClick: clearAiLogs }, "清空日志")
       );
@@ -3436,6 +3880,9 @@
               d.kind === "summary" ? "总结" : "过滤"),
             el("span", { style: { fontFamily: "monospace", fontSize: 13 } }, d.model || "(未记录模型)"),
             statusNode,
+            d.kind === "filter" ? el(InfoTip, {
+              text: "过滤结果按文章缓存；失败按不重复放行并缓存。被判重复的文章仍保留在库中，可在「已过滤」视图查看。",
+            }) : null,
             el("button", {
               style: Object.assign({}, S.btn, { marginLeft: "auto" }),
               onClick: function () {
@@ -3475,17 +3922,12 @@
             key: "out-" + d.id,
             label: "输出", text: d.output,
             initialOpen: d.kind === "summary",
-          }),
-          d.kind === "filter" ? el("div", { style: S.note },
-            "过滤结果按文章缓存；失败按不重复放行并缓存。被判重复的文章仍保留在库中，可在「已过滤」视图查看。") : null
+          })
         );
       }
 
       return el("div", null,
         header,
-        el("div", { style: Object.assign({}, S.note, { marginBottom: 10 }) },
-          "记录真实的 AI 总结与主题过滤请求（含失败），只记请求内容，不记 API Key 与请求头。" +
-          "日志保存在本地面板库，默认保留最近 7 天 / 500 条，可在「设置」页调整或关闭。"),
         filters,
         el("div", {
           style: {
@@ -3526,10 +3968,13 @@
       }
 
       return el("div", { style: S.groupCard },
-        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "AI 请求日志"),
-        el("div", { style: S.note },
-          "记录 AI 总结与主题过滤的请求时间、模型、系统提示词、输入与输出（含失败），供「AI 日志」页查看。" +
-          "只记请求内容，不记录 API Key 与请求头；超长字段会截断保存。"),
+        el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+          "AI 请求日志",
+          el(InfoTip, {
+            text: "记录 AI 总结与主题过滤的请求时间、模型、系统提示词、输入与输出（含失败），供「AI 日志」页查看。" +
+              "只记请求内容，不记录 API Key 与请求头；超长字段会截断保存。",
+          })
+        ),
         el("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
           check("启用日志", t.enabled, function (e) {
             setT(function (prev) { return Object.assign({}, prev, { enabled: e.target.checked }); });
@@ -3558,6 +4003,24 @@
       );
     }
 
+    function ReadingSettingsCard() {
+      return el("div", { style: S.groupCard },
+        el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+          "阅读",
+          el(InfoTip, { text: "阅读时自动把滚出屏幕顶部的文章标为已读；打开文章本身仍会标为已读。" })
+        ),
+        el("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
+          el("span", { style: S.label }, "滚动已读"),
+          el("button", {
+            type: "button",
+            style: Object.assign({}, S.switchBtn, scrollRead ? S.switchOn : null),
+            "aria-pressed": scrollRead ? "true" : "false",
+            onClick: function () { toggleScrollRead(); },
+          }, scrollRead ? "开" : "关")
+        )
+      );
+    }
+
     function renderSettingsTab() {
       if (available === false) {
         return el("div", { style: S.empty },
@@ -3574,13 +4037,16 @@
       return el("div", null,
         el("div", { style: S.header },
           el("span", { style: S.title }, "面板设置"),
-          el("span", { style: S.note }, "全局参数，对所有分组与订阅生效"),
           el("button", { style: S.btn, onClick: loadSettings }, "刷新")
         ),
+        el(ReadingSettingsCard, { key: "rd" }),
         el("div", { style: S.groupCard },
-          el("div", { style: { fontWeight: 700, fontSize: 15 } }, "全局总结提示词"),
-          el("div", { style: S.note },
-            "对没有分组自定义提示词的分组生效（「总结」页可按分组覆盖）。留空保存 = 清除，回落到内置默认。"),
+          el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 } },
+            "全局总结提示词",
+            el(InfoTip, {
+              text: "对没有分组自定义提示词的分组生效（「总结」页可按分组覆盖）。留空保存 = 清除，回落到内置默认。",
+            })
+          ),
           el(PromptEditor, {
             key: "gp-" + (settings.summary_prompt ? "set" : "empty"),
             draftKey: "global-prompt",
@@ -3639,14 +4105,15 @@
         el("div", { key: "groupbar", style: S.header },
           el("span", { style: S.title }, "分组总结"),
           el("span", { style: S.note }, "分组 " + (summary.groups || []).length + " 个"),
+          el(InfoTip, {
+            text: "每个分组只配置总结提示词与总结时间。" +
+              "分组设了排期时间后，组内「已启用总结」的订阅文章会攒着，到点由 AI 按提示词汇总成一份日报推送；" +
+              "未启用的订阅照常逐条推送。提示词优先级：分组自定义 > 面板全局（「设置」页） > 内置默认。" +
+              "总结模型与思考等级由 Hermes「设置 → 辅助模型」的 airss_summary 决定（默认 medium，不会用 max），面板不再单独配置。" +
+              "分组的增删与改名、组内订阅的总结/抓取开关都在「订阅源」页。",
+          }),
           el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
         ),
-        el("div", { key: "intro", style: Object.assign({}, S.note, { marginBottom: 12 }) },
-          "每个分组只配置总结提示词与总结时间。" +
-          "分组设了排期时间后，组内「已启用总结」的订阅文章会攒着，到点由 AI 按提示词汇总成一份日报推送；" +
-          "未启用的订阅照常逐条推送。提示词优先级：分组自定义 > 面板全局（「设置」页） > 内置默认。" +
-          "总结模型与思考等级由 Hermes「设置 → 辅助模型」的 airss_summary 决定（默认 medium，不会用 max），面板不再单独配置。" +
-          "分组的增删与改名、组内订阅的总结/抓取开关都在「订阅源」页。"),
       ];
       (summary.groups || []).forEach(function (g) {
         kids.push(el(GroupSummaryCard, {
@@ -3673,11 +4140,11 @@
           el("span", { style: S.srcBadge }, "提示词来源：" + props.sourceLabel[g.prompt_source || "default"]),
           el("span", { style: S.note }, "已启用总结 " + enabledCount + " / " + subCount + " 个订阅")
         ),
-        el("div", { style: Object.assign({}, S.note, { marginBottom: 2 }) },
-          "总结模型与思考等级由 Hermes「设置 → 辅助模型」的 airss_summary 决定，这里不再单独配置模型。"),
         el("div", null,
-          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
-            "总结排期（逗号分隔，HH:MM 或 5 段 cron；留空 = 不定时总结，文章逐条推送）"),
+          el("div", { style: Object.assign({}, S.note, { marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }) },
+            "总结排期",
+            el(InfoTip, { text: "逗号分隔，HH:MM 或 5 段 cron；留空 = 不定时总结，文章逐条推送。" })
+          ),
           el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
             el("input", {
               style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
@@ -3745,8 +4212,12 @@
           onClick: function () { onBoardTabClick(td[0]); },
         }, td[1]);
       }),
-      tab === "board" && counts.unread > 0
-        ? el("span", { style: Object.assign({}, S.unreadBadge, { alignSelf: "center", flexShrink: 0 }) }, "未读 " + counts.unread)
+      tab === "board" && !isMobile && counts.unread > 0
+        ? el("span", {
+            style: Object.assign({}, S.unreadBadge, {
+              alignSelf: "center", flexShrink: 0, marginLeft: 4,
+            }),
+          }, "未读 " + counts.unread)
         : null
     );
 

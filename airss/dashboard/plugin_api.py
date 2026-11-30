@@ -268,6 +268,27 @@ def _set_board_config(conn: sqlite3.Connection, key: str, value) -> None:
     conn.commit()
 
 
+# 阅读偏好：滚动已读默认开（与旧版 localStorage 缺省值一致）。
+_READING_SCROLL_KEY = "reading_scroll_read"
+
+# 手动抓取桥：gateway 里的 scheduler 独占抓取与推送，面板进程碰不到它。
+# 面板只写一条请求（带 requested_at），scheduler 每个轮询周期原子取走并执行，
+# 结果写回 manual_fetch_status；两边都只读写 board_config，不新增表。
+_MANUAL_FETCH_REQUEST_KEY = "manual_fetch_request"
+_MANUAL_FETCH_STATUS_KEY = "manual_fetch_status"
+
+
+def _default_reading_settings() -> dict:
+    return {"scroll_read": True}
+
+
+def _get_reading_settings(conn: sqlite3.Connection) -> dict:
+    raw = _get_board_config(conn, _READING_SCROLL_KEY)
+    if raw is None:
+        return _default_reading_settings()
+    return {"scroll_read": str(raw).strip().lower() not in ("0", "false", "off", "no")}
+
+
 # 分组级展板选项：该分组是否出现在「全部分组」聚合视图里。
 # 存在 board_config（键 group_in_all:<id>），缺省视为展示，不影响推送。
 _GROUP_IN_ALL_PREFIX = "group_in_all:"
@@ -292,6 +313,11 @@ def _groups_not_in_all(conn: sqlite3.Connection) -> list:
             continue
     return hidden
 
+
+# RSS 地址常带很长的查询参数（RSSHub 规则、站点筛选条件），500 字符会误伤正常订阅；
+# 数据库 TEXT 列本身没有长度限制，这里只挡住异常大的输入。
+_SUB_URL_MAX_CHARS = 8192
+_SUB_NAME_MAX_CHARS = 200
 
 # 与 airss/models.py 的 GLOBAL_CONFIGURABLE_FIELDS 保持一致。展板进程
 # 无法 import 插件本体，只能在写库前用白名单校验列名。
@@ -388,8 +414,9 @@ def _clean_sub_value(key: str, value):
         value = value.strip()
         if not value:
             bad(f"{key} must not be empty")
-        if len(value) > (500 if key == "url" else 200):
-            bad(f"{key} is too long")
+        limit = _SUB_URL_MAX_CHARS if key == "url" else _SUB_NAME_MAX_CHARS
+        if len(value) > limit:
+            bad(f"{key} is too long (max {limit} chars)")
         return value
     if len(value) > 10000:
         bad(f"{key} is too long (max 10000 chars)")
@@ -808,6 +835,7 @@ def board_meta():
             "counts": {"total": 0, "unread": 0, "starred": 0, "filtered": 0},
             "groups": [],
             "subscriptions": [],
+            "reading": _default_reading_settings(),
         }
     try:
         # 聚合视图（全部分组）不统计被设为「不在全部分组展示」的分组；
@@ -902,6 +930,7 @@ def board_meta():
             },
             "groups": groups,
             "subscriptions": subscriptions,
+            "reading": _get_reading_settings(conn),
         }
     except sqlite3.Error as exc:
         return {
@@ -910,7 +939,72 @@ def board_meta():
             "counts": {"total": 0, "unread": 0, "starred": 0, "filtered": 0},
             "groups": [],
             "subscriptions": [],
+            "reading": _default_reading_settings(),
         }
+    finally:
+        conn.close()
+
+
+@router.post("/board/fetch-now")
+def board_fetch_now():
+    """请求 gateway 里的 scheduler 立即抓取全部订阅源。
+
+    抓取与推送只能在 gateway 进程执行（面板进程没有 scheduler），这里只落
+    一条请求；已有未处理的请求时不重复排队，返回同一条 requested_at。
+    """
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False, "error": "airss 数据库不存在"}
+    try:
+        existing = _get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY)
+        if existing:
+            try:
+                requested_at = str((json.loads(existing) or {}).get("requested_at") or "")
+            except Exception:
+                requested_at = ""
+            return {"ok": True, "pending": True, "requested_at": requested_at}
+        requested_at = _now_iso()
+        _set_board_config(
+            conn,
+            _MANUAL_FETCH_REQUEST_KEY,
+            json.dumps({"requested_at": requested_at}, ensure_ascii=False),
+        )
+        _set_board_config(
+            conn,
+            _MANUAL_FETCH_STATUS_KEY,
+            json.dumps({"state": "pending", "requested_at": requested_at}, ensure_ascii=False),
+        )
+        return {"ok": True, "pending": True, "requested_at": requested_at}
+    finally:
+        conn.close()
+
+
+@router.get("/board/fetch-status")
+def board_fetch_status():
+    conn = _connect()
+    if conn is None:
+        return {"available": False, "state": "idle", "pending": False}
+    try:
+        pending = _get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY) is not None
+        raw = _get_board_config(conn, _MANUAL_FETCH_STATUS_KEY)
+        data = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = {}
+        data["available"] = True
+        data["pending"] = pending
+        if pending:
+            data["state"] = "pending"
+            try:
+                req = json.loads(_get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY) or "{}")
+                data["requested_at"] = str(req.get("requested_at") or "")
+            except Exception:
+                pass
+        return data
     finally:
         conn.close()
 
@@ -2114,6 +2208,7 @@ def board_settings():
             "ai_filter": _default_ai_filter_settings(),
             "retention": _default_retention_settings(),
             "ai_log": _default_ai_log_settings(),
+            "reading": _default_reading_settings(),
         }
     try:
         return {
@@ -2124,6 +2219,7 @@ def board_settings():
             "ai_filter": _get_ai_filter_settings(conn),
             "retention": _get_retention_settings(conn),
             "ai_log": _get_ai_log_settings(conn),
+            "reading": _get_reading_settings(conn),
         }
     except sqlite3.Error as exc:
         return {
@@ -2135,7 +2231,26 @@ def board_settings():
             "ai_filter": _default_ai_filter_settings(),
             "retention": _default_retention_settings(),
             "ai_log": _default_ai_log_settings(),
+            "reading": _default_reading_settings(),
         }
+    finally:
+        conn.close()
+
+
+@router.put("/board/settings/reading")
+def board_set_reading_settings(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    scroll_read = payload.get("scroll_read")
+    if not isinstance(scroll_read, bool):
+        raise HTTPException(status_code=400, detail="scroll_read must be a boolean")
+
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        _set_board_config(conn, _READING_SCROLL_KEY, "1" if scroll_read else "0")
+        return {"ok": True, "reading": {"scroll_read": scroll_read}}
     finally:
         conn.close()
 
