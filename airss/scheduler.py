@@ -215,10 +215,11 @@ class RSSScheduler:
 
                 # 3. Daily cleanup at 03:00
                 if now.hour == 3 and now.minute == 0:
-                    retention_days = int(
-                        self.config.storage_config.get("article_retention_days", 30)
-                    )
-                    await self.db.cleanup_old_articles(retention_days)
+                    retention_days, keep_min = await self._cleanup_settings()
+                    await self.db.cleanup_old_articles(retention_days, keep_min)
+                    log_enabled, log_days, log_max = await self._ai_log_settings()
+                    if log_enabled:
+                        await self.db.cleanup_ai_request_logs(log_days, log_max)
 
             except asyncio.CancelledError:
                 break
@@ -230,6 +231,71 @@ class RSSScheduler:
                 if not self.running or stop_event.is_set():
                     break
                 await asyncio.sleep(1)
+
+    async def _cleanup_settings(self) -> Tuple[int, int]:
+        """清理参数：展板「设置」页（board_config）优先，回退插件 storage_config。"""
+        storage = self.config.storage_config
+        try:
+            default_days = int(storage.get("article_retention_days", 30) or 30)
+        except (TypeError, ValueError):
+            default_days = 30
+        try:
+            default_keep = int(storage.get("min_articles_per_subscription", 0) or 0)
+        except (TypeError, ValueError):
+            default_keep = 0
+
+        days, keep = default_days, default_keep
+        try:
+            raw_days = await self.db.get_board_config("article_retention_days")
+            raw_keep = await self.db.get_board_config("min_articles_per_subscription")
+        except Exception:
+            raw_days = raw_keep = None
+        try:
+            if raw_days not in (None, ""):
+                days = int(raw_days)
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw_keep not in (None, ""):
+                keep = int(raw_keep)
+        except (TypeError, ValueError):
+            pass
+        return max(1, min(days, 3650)), max(0, min(keep, 10000))
+
+    async def _ai_log_settings(self) -> Tuple[bool, int, int]:
+        """AI 请求日志开关与保留：board_config 优先，回退 storage_config。"""
+        storage = self.config.storage_config
+        enabled = bool(storage.get("ai_log_enabled", True))
+        try:
+            days = int(storage.get("ai_log_retention_days", 7) or 7)
+        except (TypeError, ValueError):
+            days = 7
+        try:
+            max_entries = int(storage.get("ai_log_max_entries", 500) or 500)
+        except (TypeError, ValueError):
+            max_entries = 500
+
+        try:
+            raw_enabled = await self.db.get_board_config("ai_log_enabled")
+            raw_days = await self.db.get_board_config("ai_log_retention_days")
+            raw_max = await self.db.get_board_config("ai_log_max_entries")
+        except Exception:
+            raw_enabled = raw_days = raw_max = None
+        if raw_enabled not in (None, ""):
+            enabled = str(raw_enabled).strip().lower() not in (
+                "0", "false", "off", "no"
+            )
+        try:
+            if raw_days not in (None, ""):
+                days = int(raw_days)
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw_max not in (None, ""):
+                max_entries = int(raw_max)
+        except (TypeError, ValueError):
+            pass
+        return bool(enabled), max(1, min(days, 3650)), max(0, min(max_entries, 20000))
 
     async def recover_unpushed_backlogs(self) -> None:
         """Scan active subscriptions and push any unpushed articles within the last 24 hours."""
@@ -298,6 +364,7 @@ class RSSScheduler:
 
         # Store newly discovered articles
         new_article_ids: Set[int] = set()
+        new_articles: List[RSSArticle] = []
         if res.articles:
             # Filter content_to_remove regex & black_keyword
             filtered_articles = []
@@ -330,11 +397,59 @@ class RSSScheduler:
             for art in filtered_articles:
                 art_id = await self.db.add_article(art)
                 if art_id is not None:
+                    art.id = art_id
                     new_article_ids.add(art_id)
+                    new_articles.append(art)
+
+        # AI 主题过滤在抓取后就执行，不依赖是否绑定推送接收端：
+        # 面板的「已过滤」视图对没有接收端的订阅也应有内容。
+        if sub.ai_filter_enabled and sub.id:
+            try:
+                await self._run_ai_filter(sub, new_articles)
+            except Exception as exc:
+                logger.warning(
+                    f"AI filter failed during fetch of subscription {sub.id} ({sub.name}): {exc}"
+                )
 
         # Deliver newly discovered articles + catch up on unpushed backlogs (<24h)
         await self.deliver_subscription_articles(sub, new_article_ids)
         return len(new_article_ids)
+
+    async def _run_ai_filter(
+        self, sub: RSSSubscription, new_articles: List[RSSArticle]
+    ) -> None:
+        """判断本次新文章 + 少量历史未判定文章，结果缓存在 articles.ai_filter_result。
+
+        backfill 让刚开启过滤的老订阅能逐步追上积压，每次抓取最多处理
+        ai_filter_backfill_limit 篇（默认 50），避免一次性打爆模型。
+        """
+        if not sub.id:
+            return
+        try:
+            backfill_limit = int(
+                self.config.ai_config.get("ai_filter_backfill_limit", 50) or 0
+            )
+        except (TypeError, ValueError):
+            backfill_limit = 50
+        backfill_limit = max(0, min(backfill_limit, 500))
+
+        to_check: List[RSSArticle] = list(new_articles)
+        if backfill_limit > 0:
+            exclude_ids = [a.id for a in to_check if a.id is not None]
+            backlog = await self.db.get_unchecked_articles(
+                sub.id, limit=backfill_limit, exclude_ids=exclude_ids
+            )
+            to_check.extend(backlog)
+        if not to_check:
+            return
+
+        await self.filter_service.filter_duplicate_articles(
+            to_check,
+            group_id=sub.source_group_id,
+            subscription_prompt=sub.ai_filter_prompt,
+            ref_count=sub.ai_filter_ref_count,
+            subscription_id=sub.id,
+        )
 
     async def deliver_subscription_articles(
         self, sub: RSSSubscription, new_article_ids: Set[int]
@@ -476,9 +591,15 @@ class RSSScheduler:
 
             kept.append(art)
 
-        # AI duplicate topic filter
-        if cfg.get("ai_filter_enabled", False) and kept:
-            duplicate_ids = await self.filter_service.filter_duplicate_articles(kept)
+        # AI duplicate topic filter（订阅源级开关，取代旧的个人配置）
+        if sub.ai_filter_enabled and kept:
+            duplicate_ids = await self.filter_service.filter_duplicate_articles(
+                kept,
+                group_id=sub.source_group_id,
+                subscription_prompt=sub.ai_filter_prompt,
+                ref_count=sub.ai_filter_ref_count,
+                subscription_id=sub.id,
+            )
             final_kept = []
             for art in kept:
                 if art.id in duplicate_ids:

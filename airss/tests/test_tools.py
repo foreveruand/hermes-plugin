@@ -81,15 +81,11 @@ async def test_tools_crud(tmp_path):
     assert res_rename["success"] is True
     assert (await db.get_group(group_id)).name == "Renamed Group"
 
+    # summary_model 已弃用：模型统一由 Hermes 辅助模型决定，工具不再写入。
     res_model = await handlers.handle_rss_group(
         action="update", group_id=group_id, summary_model=" gpt-4.1-mini "
     )
     assert res_model["success"] is True
-    assert (await db.get_group(group_id)).summary_model == "gpt-4.1-mini"
-    res_model_clear = await handlers.handle_rss_group(
-        action="update", group_id=group_id, summary_model=""
-    )
-    assert res_model_clear["success"] is True
     assert (await db.get_group(group_id)).summary_model is None
 
     moved = await handlers.handle_rss_subscription(

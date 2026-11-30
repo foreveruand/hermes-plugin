@@ -46,17 +46,11 @@ async def test_rssgroup_rename(tmp_path):
         bad = await handlers.cmd_rss_group("rename abc 名称")
         assert "用法" in bad
 
-        # 总结模型：设置 / 用 default 清除 / 非法 ID
+        # 总结模型命令已弃用，统一走 Hermes 辅助模型。
         set_model = await handlers.cmd_rss_group("model %d gpt-4.1-mini" % gid)
-        assert "gpt-4.1-mini" in set_model
-        assert (await db.get_group(gid)).summary_model == "gpt-4.1-mini"
-
-        cleared = await handlers.cmd_rss_group("model %d default" % gid)
-        assert "清除" in cleared
+        assert "弃用" in set_model
         assert (await db.get_group(gid)).summary_model is None
-
-        assert "未找到" in await handlers.cmd_rss_group("model 999 m")
-        assert "用法" in await handlers.cmd_rss_group("model abc m")
+        assert "弃用" in await handlers.cmd_rss_group("model 999 m")
     finally:
         await db.close()
 

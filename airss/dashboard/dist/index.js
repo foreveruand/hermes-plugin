@@ -116,6 +116,7 @@
       name: "", url: "", interval: 5, source_group_id: 1,
       cookies: "", black_keyword: "", content_to_remove: "",
       max_image_number: 0, ai_summary_enabled: false,
+      ai_filter_enabled: false, ai_filter_prompt: "", ai_filter_ref_count: 0,
       enable_proxy: false, stop: false, visible_in_panel: true,
     };
   }
@@ -131,6 +132,9 @@
       content_to_remove: sub.content_to_remove || "",
       max_image_number: sub.max_image_number || 0,
       ai_summary_enabled: !!sub.ai_summary_enabled,
+      ai_filter_enabled: !!sub.ai_filter_enabled,
+      ai_filter_prompt: sub.ai_filter_prompt || "",
+      ai_filter_ref_count: sub.ai_filter_ref_count || 0,
       enable_proxy: !!sub.enable_proxy,
       stop: !!sub.stop,
       visible_in_panel: sub.visible_in_panel !== false,
@@ -220,12 +224,31 @@
     cardBody: { padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, flex: 1 },
     cardTitle: { fontSize: 15, fontWeight: 600, lineHeight: 1.4 },
     metaLine: { fontSize: 12, opacity: 0.65, display: "flex", gap: 8, flexWrap: "wrap" },
-    fbRow: { display: "flex", gap: 8, marginTop: "auto", paddingTop: 4, flexWrap: "wrap" },
-    fbBtn: {
-      padding: "3px 10px", borderRadius: 999, fontSize: 12, cursor: "pointer",
+    /* 文章操作：图标按钮，选中态才上色；手机端放大触控区 */
+    fbActs: { display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" },
+    fbIcon: {
+      width: 26, height: 24, padding: 0, borderRadius: 7, cursor: "pointer",
       border: "1px solid rgba(127,127,127,.4)", background: "transparent",
+      color: "inherit", display: "inline-flex", alignItems: "center",
+      justifyContent: "center", flexShrink: 0, opacity: 0.65,
     },
-    fbOn: { background: "rgba(127,127,127,.30)", fontWeight: 700 },
+    fbIconMobile: { width: 30, height: 28, borderRadius: 8 },
+    fbIconLike: {
+      color: "#57b98a", borderColor: "rgba(76,175,125,.55)",
+      background: "rgba(76,175,125,.16)", opacity: 1,
+    },
+    fbIconDislike: {
+      color: "#e08585", borderColor: "rgba(224,122,122,.5)",
+      background: "rgba(224,122,122,.14)", opacity: 1,
+    },
+    fbIconStar: {
+      color: "#e8b74a", borderColor: "rgba(233,185,73,.55)",
+      background: "rgba(233,185,73,.14)", opacity: 1,
+    },
+    fbIconCopied: {
+      color: "#57b98a", borderColor: "rgba(76,175,125,.55)",
+      background: "rgba(76,175,125,.16)", opacity: 1,
+    },
     aiBadge: {
       fontSize: 11, padding: "1px 7px", borderRadius: 999,
       background: "rgba(200,140,0,.25)", border: "1px solid rgba(200,140,0,.6)",
@@ -400,6 +423,48 @@
       viewBox: "0 0 16 16", width: 16, height: 16, fill: "none",
       stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round",
       "aria-hidden": "true", focusable: "false", style: { display: "block" },
+    }, defs.map(function (d, i) {
+      return el(d[0], Object.assign({ key: i }, d[1]));
+    }));
+  }
+
+  /* 文章操作图标（24×24 线性图标，跟随 currentColor） */
+  var ARTICLE_ICON_DEFS = {
+    like: [
+      ["path", { d: "M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" }],
+    ],
+    dislike: [
+      ["path", { d: "M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" }],
+    ],
+    star: [
+      ["path", { d: "M12 2.6l2.94 5.96 6.58.96-4.76 4.64 1.12 6.55L12 17.6l-5.88 3.1 1.12-6.55-4.76-4.64 6.58-.96z" }],
+    ],
+    unread: [
+      ["polyline", { points: "1 4 1 10 7 10" }],
+      ["path", { d: "M3.51 15a9 9 0 1 0 2.13-9.36L1 10" }],
+    ],
+    link: [
+      ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+      ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
+    ],
+    check: [
+      ["polyline", { points: "20 6 9 17 4 12" }],
+    ],
+    chevron: [
+      ["polyline", { points: "6 9 12 15 18 9" }],
+    ],
+  };
+
+  function articleIcon(name, opts) {
+    opts = opts || {};
+    var defs = ARTICLE_ICON_DEFS[name] || [];
+    return el("svg", {
+      viewBox: "0 0 24 24", width: opts.size || 14, height: opts.size || 14,
+      fill: opts.filled ? "currentColor" : "none",
+      stroke: "currentColor", strokeWidth: 1.8,
+      strokeLinecap: "round", strokeLinejoin: "round",
+      "aria-hidden": "true", focusable: "false",
+      style: opts.style || { display: "block" },
     }, defs.map(function (d, i) {
       return el(d[0], Object.assign({ key: i }, d[1]));
     }));
@@ -915,7 +980,7 @@
         el("span", null, detail.subscription_name || ""),
         detail.author ? el("span", null, detail.author) : null,
         el("span", null, fmtTime(detail)),
-        detail.ai_filter_result === 0 ? el("span", { style: S.aiBadge }, "AI 已过滤") : null,
+        detail.ai_filter_result === 1 ? el("span", { style: S.aiBadge }, "AI 已过滤") : null,
         showingTr ? el("span", { style: S.badgeTrans }, "译文 · " + langLabel(tr.target_language || lang)) : null,
         noteText ? el("span", { style: S.badgeSoft }, "有注解") : null
       ),
@@ -1138,6 +1203,26 @@
     var summary = sumState[0], setSummary = sumState[1];
     var settingsState = useState(null); // /board/settings 的返回（全局参数）
     var settings = settingsState[0], setSettings = settingsState[1];
+
+    /* ---- AI 日志页状态 ---- */
+    var aiLogsState = useState([]);
+    var aiLogs = aiLogsState[0], setAiLogs = aiLogsState[1];
+    var aiLogTotalState = useState(0);
+    var aiLogTotal = aiLogTotalState[0], setAiLogTotal = aiLogTotalState[1];
+    var aiLogKindState = useState("all");
+    var aiLogKind = aiLogKindState[0], setAiLogKind = aiLogKindState[1];
+    var aiLogQueryState = useState("");
+    var aiLogQuery = aiLogQueryState[0], setAiLogQuery = aiLogQueryState[1];
+    var aiLogInputState = useState("");
+    var aiLogInput = aiLogInputState[0], setAiLogInput = aiLogInputState[1];
+    var aiLogSelState = useState(null);
+    var aiLogSel = aiLogSelState[0], setAiLogSel = aiLogSelState[1];
+    var aiLogDetailState = useState(null);
+    var aiLogDetail = aiLogDetailState[0], setAiLogDetail = aiLogDetailState[1];
+    var aiLogLoadingState = useState(false);
+    var aiLogLoading = aiLogLoadingState[0], setAiLogLoading = aiLogLoadingState[1];
+    var aiLogErrState = useState("");
+    var aiLogErr = aiLogErrState[0], setAiLogErr = aiLogErrState[1];
     var sumLoadState = useState(false);
     var sumLoading = sumLoadState[0], setSumLoading = sumLoadState[1];
     var sumErrState = useState("");
@@ -1221,6 +1306,53 @@
         .catch(function () {});
     }
 
+    function loadAiLogs(append) {
+      setAiLogLoading(true);
+      var off = append ? aiLogs.length : 0;
+      var path = API + "/board/ai-logs?limit=50&offset=" + off;
+      if (aiLogKind !== "all") path += "&kind=" + encodeURIComponent(aiLogKind);
+      if (aiLogQuery) path += "&q=" + encodeURIComponent(aiLogQuery);
+      return fetchJSON(path)
+        .then(function (d) {
+          if (!d || d.available === false) {
+            setAiLogErr((d && (d.error || d.detail)) || "日志暂时读不到");
+            return;
+          }
+          setAiLogErr("");
+          setAiLogTotal(d.total || 0);
+          var items = d.items || [];
+          setAiLogs(function (prev) { return append ? prev.concat(items) : items; });
+          if (!append) {
+            if (items.length) selectAiLog(items[0]);
+            else { setAiLogSel(null); setAiLogDetail(null); }
+          }
+        })
+        .catch(function (e) { setAiLogErr(e.message || "读取 AI 日志失败"); })
+        .then(function () { setAiLogLoading(false); });
+    }
+
+    function selectAiLog(item) {
+      if (!item) return;
+      setAiLogSel(item.id);
+      setAiLogDetail(null);
+      fetchJSON(API + "/board/ai-logs/" + item.id)
+        .then(function (d) { if (d && d.available !== false) setAiLogDetail(d); })
+        .catch(function () {});
+    }
+
+    function clearAiLogs() {
+      if (!window.confirm("确定清空所有 AI 请求日志？此操作不可恢复。")) return;
+      requestJSON("DELETE", API + "/board/ai-logs")
+        .then(function () {
+          okMessage("已清空 AI 日志");
+          setAiLogs([]);
+          setAiLogTotal(0);
+          setAiLogSel(null);
+          setAiLogDetail(null);
+        })
+        .catch(function (e) { configMessage("清空失败：" + e.message); });
+    }
+
     function refreshConfig() {
       return Promise.all([loadMeta(), loadSummary(), loadSettings()]).catch(function () {});
     }
@@ -1278,6 +1410,9 @@
     useEffect(function () { if (tab === "board") loadItems(true); }, [loadItems, tab]);
     useEffect(function () { if (tab === "summary") loadSummary(); }, [tab]);
     useEffect(function () { if (tab === "settings") loadSettings(); }, [tab]);
+    useEffect(function () {
+      if (tab === "logs") loadAiLogs(false);
+    }, [tab, aiLogKind, aiLogQuery]);
 
     /* ---- 瀑布流：流末尾观察器自动加载下一页 ---- */
     useEffect(function () {
@@ -1866,6 +2001,9 @@
         content_to_remove: String(d.content_to_remove || ""),
         max_image_number: parseInt(d.max_image_number, 10) || 0,
         ai_summary_enabled: !!d.ai_summary_enabled,
+        ai_filter_enabled: !!d.ai_filter_enabled,
+        ai_filter_prompt: String(d.ai_filter_prompt || ""),
+        ai_filter_ref_count: parseInt(d.ai_filter_ref_count, 10) || 0,
         enable_proxy: !!d.enable_proxy,
         stop: !!d.stop,
         visible_in_panel: d.visible_in_panel !== false,
@@ -1949,30 +2087,56 @@
   }
 
     /* ---- 条目渲染 ---- */
-    function actionButtons(item) {
-      return el("div", { style: S.fbRow },
-        el("button", {
-          style: Object.assign({}, S.fbBtn, item.feedback === 1 ? S.fbOn : null),
+    /* 文章操作改成图标按钮：语义靠 title/aria-label 保留，选中态用颜色区分 */
+    function actionButtons(item, extraStyle) {
+      var iconSize = isMobile ? 15 : 14;
+      var btnStyle = isMobile ? S.fbIconMobile : null;
+
+      function btn(key, opts) {
+        return el("button", {
+          key: key, type: "button",
+          style: Object.assign({}, S.fbIcon, btnStyle, opts.active ? opts.onStyle : null),
+          title: opts.title,
+          "aria-label": opts.title,
+          "aria-pressed": opts.pressed === undefined ? null : (opts.pressed ? "true" : "false"),
+          onClick: opts.onClick,
+        }, articleIcon(opts.icon, { size: iconSize, filled: opts.filled }));
+      }
+
+      return el("div", { style: Object.assign({}, S.fbActs, extraStyle || null) }, [
+        btn("like", {
+          icon: "like",
+          title: item.feedback === 1 ? "已喜欢（点击取消）" : "喜欢",
+          active: item.feedback === 1, onStyle: S.fbIconLike,
+          pressed: item.feedback === 1,
           onClick: function (e) { onFeedback(item, 1, e); },
-        }, item.feedback === 1 ? "♥ 已喜欢" : "♡ 喜欢"),
-        el("button", {
-          style: Object.assign({}, S.fbBtn, item.feedback === -1 ? S.fbOn : null),
+        }),
+        btn("dislike", {
+          icon: "dislike",
+          title: item.feedback === -1 ? "已标记不感兴趣（点击取消）" : "不感兴趣",
+          active: item.feedback === -1, onStyle: S.fbIconDislike,
+          pressed: item.feedback === -1,
           onClick: function (e) { onFeedback(item, -1, e); },
-        }, item.feedback === -1 ? "已不感兴趣" : "不感兴趣"),
-        el("button", {
-          style: Object.assign({}, S.fbBtn, item.starred ? S.fbOn : null),
+        }),
+        btn("star", {
+          icon: "star",
+          title: item.starred ? "已收藏（点击取消）" : "收藏",
+          active: item.starred, onStyle: S.fbIconStar, filled: !!item.starred,
+          pressed: !!item.starred,
           onClick: function (e) { onStar(item, e); },
-        }, item.starred ? "★ 已收藏" : "☆ 收藏"),
-        item.read && !item.delivered ? el("button", {
-          style: S.fbBtn,
+        }),
+        item.read && !item.delivered ? btn("unread", {
+          icon: "unread",
+          title: "标为未读",
           onClick: function (e) { onMarkUnread(item, e); },
-        }, "标为未读") : null,
-        item.link ? el("button", {
-          style: S.fbBtn,
-          title: "复制文章链接",
+        }) : null,
+        item.link ? btn("link", {
+          icon: copiedId === item.id ? "check" : "link",
+          title: copiedId === item.id ? "已复制链接" : "复制文章链接",
+          active: copiedId === item.id, onStyle: S.fbIconCopied,
           onClick: function (e) { onCopyLink(item, e); },
-        }, copiedId === item.id ? "✓ 已复制" : "复制链接") : null
-      );
+        }) : null,
+      ]);
     }
 
     function metaBits(item) {
@@ -1984,7 +2148,7 @@
         item.delivered
           ? el("span", { key: "d", style: S.badgeSoft }, "已推送")
           : null,
-        item.ai_filter_result === 0
+        item.ai_filter_result === 1
           ? el("span", { key: "ai", style: S.aiBadge }, "AI 已过滤")
           : null,
         tr ? el("span", { key: "tr", style: S.badgeTrans }, "已翻译") : null,
@@ -2022,7 +2186,7 @@
           style: { display: "flex", gap: 8, alignItems: "flex-start" },
         }, unreadDot(item), el("div", { style: S.cardTitle }, item.title || "(无标题)")),
         el("div", { key: "m", style: S.metaLine }, metaBits(item)),
-        el("div", { key: "f" }, actionButtons(item)),
+        el("div", { key: "f", style: { marginTop: "auto", paddingTop: 4 } }, actionButtons(item)),
       ]));
       return el("div", {
         key: item.id, style: cardStyle(item, S.card), "data-airss-card": item.id,
@@ -2038,21 +2202,29 @@
         "data-airss-card": item.id,
         onClick: function () { openItem(item); },
       },
-        item.image ? el("img", {
-          src: item.image, loading: "lazy", alt: "",
-          style: { width: 84, height: 84, objectFit: "cover", borderRadius: 8, flexShrink: 0 },
-        }) : null,
         el("div", { style: { flex: 1, display: "flex", flexDirection: "column", gap: 6, minWidth: 0 } },
           el("div", { style: { display: "flex", gap: 8, alignItems: "flex-start" } },
             unreadDot(item),
             el("div", { style: S.cardTitle }, item.title || "(无标题)")),
-          el("div", { style: S.metaLine }, metaBits(item)),
           el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-            actionButtons(item),
+            el("div", { style: S.metaLine }, metaBits(item)),
+            actionButtons(item, { marginLeft: "auto" }),
             el("button", {
-              style: S.fbBtn,
+              type: "button",
+              style: Object.assign({}, S.fbIcon, isMobile ? S.fbIconMobile : null, {
+                width: isMobile ? 30 : 22, background: "transparent", borderColor: "transparent",
+              }),
+              title: expanded ? "收起正文" : "展开正文",
+              "aria-label": expanded ? "收起正文" : "展开正文",
+              "aria-expanded": expanded ? "true" : "false",
               onClick: function (e) { toggleExpand(item, e); },
-            }, expanded ? "收起" : "展开")
+            }, articleIcon("chevron", {
+              size: isMobile ? 15 : 14,
+              style: {
+                display: "block", transition: "transform .2s ease",
+                transform: expanded ? "rotate(180deg)" : "none",
+              },
+            }))
           )
         )
       );
@@ -2407,7 +2579,7 @@
           el("span", { style: { fontWeight: 700, fontSize: 14 } },
             isNew ? "添加订阅" : "编辑订阅 · " + (sub.name || sub.id)),
           el("span", { style: S.note },
-            isNew ? "常用项在这一屏，过滤与图片在「高级设置」" : "ID " + sub.id)
+            isNew ? "常用项在这一屏，AI 过滤与图片在「高级设置」" : "ID " + sub.id)
         ),
         el("div", { style: S.formGrid },
           field("RSS URL", el("input", {
@@ -2449,7 +2621,7 @@
             }),
         el("details", null,
           el("summary", { style: { cursor: "pointer", fontSize: 13, opacity: 0.85 } },
-            "高级设置 · 过滤 / 图片 / Cookies / 代理（翻译在「设置」页）"),
+            "高级设置 · AI 过滤 / 图片 / Cookies / 代理（翻译在「设置」页）"),
           el("div", {
             style: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
           },
@@ -2478,6 +2650,33 @@
               check("抓取走代理", d.enable_proxy, function (e) {
                 setDraftField("enable_proxy", e.target.checked);
               })
+            ),
+            el("div", {
+              style: {
+                border: "1px solid rgba(127,127,127,.3)", borderRadius: 10,
+                padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8,
+              },
+            },
+              el("div", { style: { fontWeight: 600, fontSize: 13 } }, "AI 主题去重过滤"),
+              el("div", { style: S.note },
+                "开启后，抓取到的新文章会与该分组内的已抓文章比较，标题重复（同一事件/同一新闻）的标记为已过滤。" +
+                "模型与参考数量默认取「设置」页的全局配置；这里可为本订阅源单独指定提示词与参考文章数。"),
+              check("为本订阅源启用 AI 过滤", d.ai_filter_enabled, function (e) {
+                setDraftField("ai_filter_enabled", e.target.checked);
+              }),
+              el("div", { style: S.formGrid },
+                field("参考文章数量（0 = 用全局默认）", el("input", {
+                  style: S.input, type: "number", min: 0, max: 1000,
+                  value: d.ai_filter_ref_count,
+                  onChange: function (e) { setDraftField("ai_filter_ref_count", e.target.value); },
+                })),
+                field("个性化过滤提示词（可留空）", el("textarea", {
+                  style: Object.assign({}, S.textarea, { minHeight: 60 }),
+                  value: d.ai_filter_prompt,
+                  placeholder: "留空使用全局过滤规则；填写后追加为本订阅源的额外要求",
+                  onChange: function (e) { setDraftField("ai_filter_prompt", e.target.value); },
+                }), true)
+              )
             ),
           )
         ),
@@ -2638,7 +2837,8 @@
           "按钮即状态：抓取 · 开 = 正在抓取与推送，总结 · 开 = 文章进分组定时总结。" +
           "分组右侧可直接重命名或删除（删除仅限空分组，与 /rssgroup 命令一致）；" +
           "点「设置」可控制它是否出现在展板的「全部分组」里。" +
-          "排期、提示词与总结模型在「总结」页配置；翻译语言、自动翻译与翻译模型在「设置」页配置。"),
+          "AI 主题去重过滤在订阅的「高级设置」里开关，模型与参考文章数在「设置」页统一配置；" +
+          "排期与提示词在「总结」页配置；总结模型在 Hermes 辅助模型 airss_summary 配置；翻译语言、自动翻译与翻译模型在「设置」页配置。"),
         adding ? el("div", { style: { marginBottom: 12 } },
           renderSubEditor(null, newDraft, true)) : null,
         groupAdd ? el("div", { style: Object.assign({}, S.groupCard, { marginBottom: 12 }) },
@@ -2691,7 +2891,7 @@
                     g.in_all
                       ? "该分组的文章会出现在「全部分组」视图和全局计数里。"
                       : "只在选中「" + g.name + "」时显示；「全部分组」视图和全局未读计数不含该分组。"),
-                  el("span", { style: S.note }, "排期、提示词与总结模型在「总结」页。")
+                  el("span", { style: S.note }, "排期与提示词在「总结」页。")
                 ) : null,
               }, g.items.length
                 ? g.items.map(renderSubRow)
@@ -2918,6 +3118,446 @@
       );
     }
 
+    function AIFilterSettingsCard(props) {
+      var s = props.settings || {};
+      var route = s.route || {};
+      var st = useState(function () {
+        return {
+          ref_count: s.ref_count == null ? 50 : s.ref_count,
+          batch_size: s.batch_size == null ? 0 : s.batch_size,
+          prompt: s.prompt || "",
+        };
+      });
+      var t = st[0], setT = st[1];
+      var savedSt = useState(false);
+      var saved = savedSt[0], setSaved = savedSt[1];
+      var busySt = useState(false);
+      var busy = busySt[0], setBusy = busySt[1];
+
+      function save() {
+        setBusy(true);
+        setSaved(false);
+        requestJSON("PUT", API + "/board/settings/ai-filter", {
+          ref_count: parseInt(t.ref_count, 10) || 0,
+          batch_size: parseInt(t.batch_size, 10) || 0,
+          prompt: String(t.prompt || ""),
+        })
+          .then(function () { setSaved(true); loadSettings(); })
+          .catch(function (e) { configMessage("保存 AI 过滤设置失败：" + e.message); })
+          .then(function () { setBusy(false); });
+      }
+
+      var routeText = "Hermes 辅助模型 · airss_filter：" +
+        (route.provider || "auto") +
+        (route.model ? " / " + route.model : " / 跟随主模型") +
+        " · 思考 " + (route.reasoning_effort || "low");
+
+      return el("div", { style: S.groupCard },
+        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "AI 主题去重过滤"),
+        el("div", { style: S.note },
+          "订阅源在「订阅源 · 高级设置」里开启过滤后生效。" +
+          "模型、provider、思考等级统一由 Hermes「设置 → 辅助模型」的 airss_filter 决定（这里是只读状态）；" +
+          "本卡片只保留过滤自身的参数：参考文章只取同分组、不跨组；" +
+          "每次请求一起判断「每批文章数」篇（0 = 全部一次），同批文章互不作为参考。" +
+          "把 airss_filter 的 provider 设为 typesafe-jev 即走 Jev 决策模型，凭据复用 jev-approvals。"),
+        el("div", { style: Object.assign({}, S.note, { fontFamily: "monospace", fontSize: 12 }) }, routeText),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          el("input", {
+            style: Object.assign({}, S.input, { width: 150 }),
+            type: "number", min: 1, max: 1000,
+            value: t.ref_count,
+            title: "过滤时作为参照的同分组文章数量",
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { ref_count: e.target.value }); });
+            },
+          }),
+          el("span", { style: Object.assign({}, S.note, { alignSelf: "center" }) }, "参考文章数"),
+          el("input", {
+            style: Object.assign({}, S.input, { width: 150 }),
+            type: "number", min: 0, max: 500,
+            value: t.batch_size,
+            title: "每次请求一起判断的文章数；0 = 全部一次。参考文章不计入此数",
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { batch_size: e.target.value }); });
+            },
+          }),
+          el("span", { style: Object.assign({}, S.note, { alignSelf: "center" }) }, "每批文章数（0=不限）")
+        ),
+        el("div", null,
+          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
+            "全局过滤提示词（留空使用内置默认；订阅源个性化提示词会追加在后面）"),
+          el("textarea", {
+            style: Object.assign({}, S.textarea, { minHeight: 80 }),
+            value: t.prompt,
+            placeholder: "留空使用内置默认规则",
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { prompt: e.target.value }); });
+            },
+          }),
+          s.default_prompt ? el("details", { style: { marginTop: 4 } },
+            el("summary", { style: { fontSize: 12, cursor: "pointer", opacity: 0.75 } }, "查看内置默认提示词"),
+            el("pre", {
+              style: {
+                whiteSpace: "pre-wrap", fontSize: 12, lineHeight: 1.6, opacity: 0.8,
+                border: "1px solid rgba(127,127,127,.3)", borderRadius: 8, padding: 10, marginTop: 6,
+              },
+            }, s.default_prompt)
+          ) : null
+        ),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+          el("button", { style: S.btn, disabled: busy, onClick: save }, busy ? "保存中…" : "保存 AI 过滤设置"),
+          saved ? el("span", { style: { fontSize: 12, opacity: 0.7 } }, "已保存") : null
+        )
+      );
+    }
+
+    function RetentionSettingsCard(props) {
+      var s = props.settings || {};
+      var st = useState(function () {
+        return {
+          days: s.article_retention_days == null ? 30 : s.article_retention_days,
+          keep: s.min_articles_per_subscription == null ? 0 : s.min_articles_per_subscription,
+        };
+      });
+      var t = st[0], setT = st[1];
+      var savedSt = useState(false);
+      var saved = savedSt[0], setSaved = savedSt[1];
+      var busySt = useState(false);
+      var busy = busySt[0], setBusy = busySt[1];
+
+      function save() {
+        setBusy(true);
+        setSaved(false);
+        requestJSON("PUT", API + "/board/settings/retention", {
+          article_retention_days: parseInt(t.days, 10) || 30,
+          min_articles_per_subscription: parseInt(t.keep, 10) || 0,
+        })
+          .then(function () {
+            setSaved(true);
+            loadSettings();
+          })
+          .catch(function (e) { configMessage("保存清理设置失败：" + e.message); })
+          .then(function () { setBusy(false); });
+      }
+
+      return el("div", { style: S.groupCard },
+        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "文章清理"),
+        el("div", { style: S.note },
+          "每天 03:00 清理，按「抓取时间」计算，不看文章发布时间——" +
+          "新抓到的旧视频/旧文章不会因为发布时间早而被立刻删掉。" +
+          "两个条件同时满足才会删除：超过保留天数，且该订阅源内更新的文章数已达到「至少保留篇数」。" +
+          "保留篇数内的文章永远不删，可作为 AI 去重的参考。"),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+          el("span", { style: S.label }, "保留天数"),
+          el("input", {
+            style: Object.assign({}, S.input, { width: 130 }),
+            type: "number", min: 1, max: 3650,
+            value: t.days,
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { days: e.target.value }); });
+            },
+          }),
+          el("span", { style: Object.assign({}, S.note, { marginLeft: 4 }) }, "每个订阅源至少保留"),
+          el("input", {
+            style: Object.assign({}, S.input, { width: 130 }),
+            type: "number", min: 0, max: 10000,
+            value: t.keep,
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { keep: e.target.value }); });
+            },
+          }),
+          el("span", { style: Object.assign({}, S.note, { marginLeft: 4 }) }, "篇（0 = 不设下限）")
+        ),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+          el("button", { style: S.btn, disabled: busy, onClick: save }, busy ? "保存中…" : "保存清理设置"),
+          saved ? el("span", { style: { fontSize: 12, opacity: 0.7 } }, "已保存") : null
+        )
+      );
+    }
+
+    /* ---- AI 日志页 ---- */
+    function fmtLogTime(value) {
+      if (!value) return "";
+      return String(value).replace("T", " ").slice(0, 19);
+    }
+
+    function logScope(l) {
+      if (l.group_name) return "分组 · " + l.group_name;
+      if (l.subscription_name) return "订阅 · " + l.subscription_name;
+      return "全局";
+    }
+
+    function logStats(l) {
+      var parts = [];
+      parts.push((l.article_count || 0) + " 篇");
+      if (l.kind === "filter") parts.push("命中 " + (l.duplicate_count || 0));
+      if (l.batch_index) parts.push("第 " + l.batch_index + " 批");
+      return parts.join(" · ");
+    }
+
+    function LogBlock(props) {
+      var st = useState(!!props.initialOpen);
+      var open = st[0], setOpen = st[1];
+      return el("div", { style: { display: "flex", flexDirection: "column", gap: 4 } },
+        el("div", {
+          style: {
+            display: "flex", alignItems: "center", gap: 8,
+            fontSize: 12, fontWeight: 600, opacity: 0.8,
+          },
+        },
+          el("span", null, props.label),
+          el("button", {
+            style: { marginLeft: "auto", padding: "1px 8px", fontSize: 11 },
+            onClick: function () { setOpen(!open); },
+          }, open ? "收起" : "展开")
+        ),
+        el("pre", {
+          style: {
+            margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word",
+            fontFamily: "monospace", fontSize: 12, lineHeight: 1.55,
+            maxHeight: open ? 300 : 110, overflow: open ? "auto" : "hidden",
+            border: "1px solid rgba(127,127,127,.3)", borderRadius: 8,
+            padding: "8px 9px", background: "rgba(127,127,127,.08)",
+          },
+        }, props.text || "(空)")
+      );
+    }
+
+    function renderLogsTab() {
+      var kindChips = el("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+        [["all", "全部"], ["summary", "总结"], ["filter", "过滤"]].map(function (k) {
+          return el("button", {
+            key: k[0],
+            style: Object.assign({}, S.chip, aiLogKind === k[0] ? S.chipOn : null),
+            onClick: function () { setAiLogKind(k[0]); },
+          }, k[1]);
+        })
+      );
+
+      var header = el("div", { style: S.header },
+        el("span", { style: S.title }, "AI 日志"),
+        el("span", { style: S.note }, "共 " + aiLogTotal + " 条 · 每次真实请求一行"),
+        el("button", { style: S.btn, onClick: function () { loadAiLogs(false); } }, "刷新"),
+        el("button", { style: S.dangerBtn, onClick: clearAiLogs }, "清空日志")
+      );
+
+      var filters = el("div", { style: S.toolbar },
+        kindChips,
+        el("input", {
+          style: Object.assign({}, S.input, { flex: 1, minWidth: 180 }),
+          value: aiLogInput,
+          placeholder: "搜索模型 / 提示词 / 输出内容，回车确认",
+          onChange: function (e) { setAiLogInput(e.target.value); },
+          onKeyDown: function (e) {
+            if (e.key === "Enter") setAiLogQuery(aiLogInput.trim());
+          },
+        }),
+        el("button", {
+          style: S.btn,
+          onClick: function () { setAiLogQuery(aiLogInput.trim()); },
+        }, "搜索"),
+        (aiLogQuery || aiLogInput) ? el("button", {
+          style: S.btn,
+          onClick: function () { setAiLogInput(""); setAiLogQuery(""); },
+        }, "清除搜索") : null
+      );
+
+      var listRows = aiLogs.map(function (l) {
+        var selected = l.id === aiLogSel;
+        return el("div", {
+          key: l.id,
+          style: {
+            display: "flex", flexDirection: "column", gap: 3,
+            padding: "8px 10px", cursor: "pointer",
+            borderBottom: "1px solid rgba(127,127,127,.18)",
+            background: selected ? "rgba(127,127,127,.16)" : "transparent",
+            boxShadow: selected ? "inset 2px 0 0 rgba(80,140,220,.9)" : "none",
+          },
+          onClick: function () { selectAiLog(l); },
+        },
+          el("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
+            el("span", { style: { fontFamily: "monospace", fontSize: 11, opacity: 0.7 } },
+              fmtLogTime(l.created_at)),
+            el("span", { style: l.kind === "summary" ? S.srcBadge : S.badgeTrans },
+              l.kind === "summary" ? "总结" : "过滤"),
+            l.status !== "ok" ? el("span", { style: S.aiBadge }, "失败") : null
+          ),
+          el("div", {
+            style: {
+              fontSize: 12, overflow: "hidden", textOverflow: "ellipsis",
+              whiteSpace: "nowrap", opacity: 0.9,
+            },
+            title: l.model || "",
+          }, l.model || "(未记录模型)"),
+          el("div", { style: { fontSize: 11, opacity: 0.65 } },
+            logScope(l) + " · " + logStats(l))
+        );
+      });
+
+      var listPane = el("div", {
+        style: {
+          maxHeight: 480, overflow: "auto",
+          border: "1px solid rgba(127,127,127,.3)", borderRadius: 10,
+        },
+      },
+        aiLogLoading && !aiLogs.length ? el("div", { style: S.empty }, "加载中…") : null,
+        aiLogErr ? el("div", { style: Object.assign({}, S.errorNote, { margin: 10 }) }, aiLogErr) : null,
+        !aiLogLoading && !aiLogErr && !aiLogs.length
+          ? el("div", { style: S.empty }, "还没有 AI 请求记录。开启过滤或等到下一次总结排期后会出现。")
+          : null,
+        listRows,
+        aiLogs.length < aiLogTotal ? el("div", { style: { padding: 10, textAlign: "center" } },
+          el("button", {
+            style: S.btn, disabled: aiLogLoading,
+            onClick: function () { loadAiLogs(true); },
+          }, aiLogLoading ? "加载中…" : "加载更多")
+        ) : null
+      );
+
+      var detailPane;
+      if (!aiLogSel) {
+        detailPane = el("div", { style: S.empty }, "左侧选择一条记录查看详情。");
+      } else if (!aiLogDetail) {
+        detailPane = el("div", { style: S.empty }, "加载中…");
+      } else {
+        var d = aiLogDetail;
+        var statusNode = d.status === "ok"
+          ? el("span", { style: S.badgeTrans }, "成功")
+          : el("span", { style: S.aiBadge }, "失败");
+        detailPane = el("div", {
+          style: {
+            display: "flex", flexDirection: "column", gap: 10, padding: "10px 12px",
+            border: "1px solid rgba(127,127,127,.3)", borderRadius: 10,
+            maxHeight: 480, overflow: "auto",
+          },
+        },
+          el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+            el("span", { style: d.kind === "summary" ? S.srcBadge : S.badgeTrans },
+              d.kind === "summary" ? "总结" : "过滤"),
+            el("span", { style: { fontFamily: "monospace", fontSize: 13 } }, d.model || "(未记录模型)"),
+            statusNode,
+            el("button", {
+              style: Object.assign({}, S.btn, { marginLeft: "auto" }),
+              onClick: function () {
+                var payload = {
+                  id: d.id, created_at: d.created_at, kind: d.kind,
+                  provider: d.provider, model: d.model, status: d.status,
+                  error: d.error, duration_ms: d.duration_ms,
+                  group: d.group_name || null, subscription: d.subscription_name || null,
+                  batch_index: d.batch_index, article_count: d.article_count,
+                  duplicate_count: d.duplicate_count,
+                  system_prompt: d.system_prompt, input: d.prompt, output: d.output,
+                };
+                copyText(JSON.stringify(payload, null, 2))
+                  .then(function () { okMessage("已复制日志 JSON"); })
+                  .catch(function () { configMessage("浏览器不允许自动复制"); });
+              },
+            }, "复制为 JSON")
+          ),
+          el("div", { style: { fontSize: 12, opacity: 0.7, display: "flex", gap: 10, flexWrap: "wrap" } },
+            el("span", null, fmtLogTime(d.created_at)),
+            d.provider ? el("span", null, "provider: " + d.provider) : null,
+            el("span", null, "耗时 " + (((d.duration_ms || 0) / 1000).toFixed(1)) + "s"),
+            el("span", null, logScope(d)),
+            el("span", null, logStats(d)),
+            d.truncated ? el("span", { style: S.aiBadge }, "内容已截断") : null
+          ),
+          d.error ? el("div", { style: S.errorNote }, d.error) : null,
+          el(LogBlock, {
+            key: "sys-" + d.id + "-" + (d.truncated ? "t" : "n"),
+            label: "系统提示词", text: d.system_prompt, initialOpen: false,
+          }),
+          el(LogBlock, {
+            key: "in-" + d.id,
+            label: "输入", text: d.prompt, initialOpen: false,
+          }),
+          el(LogBlock, {
+            key: "out-" + d.id,
+            label: "输出", text: d.output,
+            initialOpen: d.kind === "summary",
+          }),
+          d.kind === "filter" ? el("div", { style: S.note },
+            "过滤结果按文章缓存；失败按不重复放行并缓存。被判重复的文章仍保留在库中，可在「已过滤」视图查看。") : null
+        );
+      }
+
+      return el("div", null,
+        header,
+        el("div", { style: Object.assign({}, S.note, { marginBottom: 10 }) },
+          "记录真实的 AI 总结与主题过滤请求（含失败），只记请求内容，不记 API Key 与请求头。" +
+          "日志保存在本地面板库，默认保留最近 7 天 / 500 条，可在「设置」页调整或关闭。"),
+        filters,
+        el("div", {
+          style: {
+            display: "grid",
+            gridTemplateColumns: isMobile ? "1fr" : "minmax(220px, 320px) 1fr",
+            gap: 10, alignItems: "start",
+          },
+        }, listPane, detailPane)
+      );
+    }
+
+    function AILogSettingsCard(props) {
+      var s = props.settings || {};
+      var st = useState(function () {
+        return {
+          enabled: s.enabled !== false,
+          retention_days: s.retention_days == null ? 7 : s.retention_days,
+          max_entries: s.max_entries == null ? 500 : s.max_entries,
+        };
+      });
+      var t = st[0], setT = st[1];
+      var savedSt = useState(false);
+      var saved = savedSt[0], setSaved = savedSt[1];
+      var busySt = useState(false);
+      var busy = busySt[0], setBusy = busySt[1];
+
+      function save() {
+        setBusy(true);
+        setSaved(false);
+        requestJSON("PUT", API + "/board/settings/ai-log", {
+          enabled: !!t.enabled,
+          retention_days: parseInt(t.retention_days, 10) || 7,
+          max_entries: parseInt(t.max_entries, 10) || 0,
+        })
+          .then(function () { setSaved(true); loadSettings(); })
+          .catch(function (e) { configMessage("保存日志设置失败：" + e.message); })
+          .then(function () { setBusy(false); });
+      }
+
+      return el("div", { style: S.groupCard },
+        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "AI 请求日志"),
+        el("div", { style: S.note },
+          "记录 AI 总结与主题过滤的请求时间、模型、系统提示词、输入与输出（含失败），供「AI 日志」页查看。" +
+          "只记请求内容，不记录 API Key 与请求头；超长字段会截断保存。"),
+        el("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
+          check("启用日志", t.enabled, function (e) {
+            setT(function (prev) { return Object.assign({}, prev, { enabled: e.target.checked }); });
+          }),
+          el("span", { style: S.label }, "保留天数"),
+          el("input", {
+            style: Object.assign({}, S.input, { width: 110 }),
+            type: "number", min: 1, max: 3650, value: t.retention_days,
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { retention_days: e.target.value }); });
+            },
+          }),
+          el("span", { style: S.label }, "最多条数"),
+          el("input", {
+            style: Object.assign({}, S.input, { width: 120 }),
+            type: "number", min: 0, max: 20000, value: t.max_entries,
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { max_entries: e.target.value }); });
+            },
+          })
+        ),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+          el("button", { style: S.btn, disabled: busy, onClick: save }, busy ? "保存中…" : "保存日志设置"),
+          saved ? el("span", { style: { fontSize: 12, opacity: 0.7 } }, "已保存") : null
+        )
+      );
+    }
+
     function renderSettingsTab() {
       if (available === false) {
         return el("div", { style: S.empty },
@@ -2965,6 +3605,18 @@
         el(TranslateSettingsCard, {
           key: "tr-" + JSON.stringify(settings.translate || {}),
           settings: settings.translate,
+        }),
+        el(AIFilterSettingsCard, {
+          key: "af-" + JSON.stringify(settings.ai_filter || {}),
+          settings: settings.ai_filter,
+        }),
+        el(RetentionSettingsCard, {
+          key: "rt-" + JSON.stringify(settings.retention || {}),
+          settings: settings.retention,
+        }),
+        el(AILogSettingsCard, {
+          key: "lg-" + JSON.stringify(settings.ai_log || {}),
+          settings: settings.ai_log,
         })
       );
     }
@@ -2990,10 +3642,10 @@
           el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
         ),
         el("div", { key: "intro", style: Object.assign({}, S.note, { marginBottom: 12 }) },
-          "每个分组只配置总结提示词、总结模型与总结时间。" +
+          "每个分组只配置总结提示词与总结时间。" +
           "分组设了排期时间后，组内「已启用总结」的订阅文章会攒着，到点由 AI 按提示词汇总成一份日报推送；" +
           "未启用的订阅照常逐条推送。提示词优先级：分组自定义 > 面板全局（「设置」页） > 内置默认。" +
-          "总结模型只覆盖模型名，provider / baseurl / apikey 仍用插件全局配置；留空则跟随全局。" +
+          "总结模型与思考等级由 Hermes「设置 → 辅助模型」的 airss_summary 决定（默认 medium，不会用 max），面板不再单独配置。" +
           "分组的增删与改名、组内订阅的总结/抓取开关都在「订阅源」页。"),
       ];
       (summary.groups || []).forEach(function (g) {
@@ -3013,37 +3665,16 @@
       var schedText = schedSt[0], setSchedText = schedSt[1];
       var schedSavedSt = useState(false);
       var schedSaved = schedSavedSt[0], setSchedSaved = schedSavedSt[1];
-      /* 分组总结模型：留空 = 跟随插件全局配置（只覆盖模型名） */
-      var modelSt = useState(function () {
-        var d = refBox.current["draft:model-" + g.id];
-        return d !== undefined ? d : (g.summary_model || "");
-      });
-      var modelText = modelSt[0], setModelText = modelSt[1];
-      var modelSavedSt = useState(false);
-      var modelSaved = modelSavedSt[0], setModelSaved = modelSavedSt[1];
-
-      function saveGroupModel() {
-        var model = String(modelText || "").trim();
-        requestJSON("PATCH", API + "/board/groups/" + g.id, { summary_model: model })
-          .then(function () {
-            delete refBox.current["draft:model-" + g.id];
-            setModelSaved(true);
-            loadSummary();
-            okMessage(model
-              ? "「" + g.name + "」的总结模型已设为 " + model
-              : "已清除「" + g.name + "」的模型覆盖，回到全局配置");
-          })
-          .catch(function (e) { configMessage("保存总结模型失败：" + e.message); });
-      }
       var enabledCount = (g.subscriptions || []).filter(function (s) { return s.ai_summary_enabled; }).length;
       var subCount = (g.subscriptions || []).length;
       return el("div", { style: S.groupCard },
         el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
           el("span", { style: { fontWeight: 700, fontSize: 15 } }, g.name),
           el("span", { style: S.srcBadge }, "提示词来源：" + props.sourceLabel[g.prompt_source || "default"]),
-          g.summary_model ? el("span", { style: S.badgeSoft }, "模型：" + g.summary_model) : null,
           el("span", { style: S.note }, "已启用总结 " + enabledCount + " / " + subCount + " 个订阅")
         ),
+        el("div", { style: Object.assign({}, S.note, { marginBottom: 2 }) },
+          "总结模型与思考等级由 Hermes「设置 → 辅助模型」的 airss_summary 决定，这里不再单独配置模型。"),
         el("div", null,
           el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
             "总结排期（逗号分隔，HH:MM 或 5 段 cron；留空 = 不定时总结，文章逐条推送）"),
@@ -3072,24 +3703,6 @@
               },
             }, "保存排期"),
             schedSaved ? el("span", { style: { fontSize: 12, opacity: 0.7, alignSelf: "center" } }, "已保存") : null
-          )
-        ),
-        el("div", null,
-          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
-            "总结模型（只覆盖模型名，provider / baseurl / apikey 仍用插件全局配置；留空 = 跟随全局）"),
-          el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-            el("input", {
-              style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
-              value: modelText, placeholder: "留空跟随全局，例如 gpt-4.1-mini",
-              onChange: function (e) {
-                setModelText(e.target.value);
-                refBox.current["draft:model-" + g.id] = e.target.value;
-                setModelSaved(false);
-              },
-              onKeyDown: function (e) { if (e.key === "Enter") saveGroupModel(); },
-            }),
-            el("button", { style: S.btn, onClick: saveGroupModel }, "保存模型"),
-            modelSaved ? el("span", { style: { fontSize: 12, opacity: 0.7, alignSelf: "center" } }, "已保存") : null
           )
         ),
         el("div", null,
@@ -3122,7 +3735,7 @@
           })
         : S.tabs,
     },
-      [["board", "展板"], ["subs", "订阅源"], ["summary", "总结"], ["settings", "设置"]].map(function (td) {
+      [["board", "展板"], ["subs", "订阅源"], ["summary", "总结"], ["logs", "AI 日志"], ["settings", "设置"]].map(function (td) {
         return el("button", {
           key: td[0],
           style: Object.assign({}, S.tab,
@@ -3139,6 +3752,7 @@
 
     var body = tab === "board" ? renderBoardTab()
       : tab === "subs" ? renderSubsTab()
+      : tab === "logs" ? renderLogsTab()
       : tab === "settings" ? renderSettingsTab()
       : renderSummaryTab();
 

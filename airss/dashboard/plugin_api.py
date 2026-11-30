@@ -193,6 +193,48 @@ def _ensure_board_table(conn: sqlite3.Connection) -> None:
             "ALTER TABLE subscriptions "
             "ADD COLUMN visible_in_panel INTEGER NOT NULL DEFAULT 1"
         )
+    # 老库迁移：订阅源级 AI 过滤配置（原为订阅者个人配置）。
+    if sub_cols and "ai_filter_enabled" not in sub_cols:
+        conn.execute(
+            "ALTER TABLE subscriptions ADD COLUMN ai_filter_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+    if sub_cols and "ai_filter_prompt" not in sub_cols:
+        conn.execute("ALTER TABLE subscriptions ADD COLUMN ai_filter_prompt TEXT DEFAULT NULL")
+    if sub_cols and "ai_filter_ref_count" not in sub_cols:
+        conn.execute(
+            "ALTER TABLE subscriptions ADD COLUMN ai_filter_ref_count INTEGER NOT NULL DEFAULT 0"
+        )
+    # ai_request_log：AI 总结 / 过滤请求日志；由 airss 本体写入，面板只读。
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_request_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            provider TEXT DEFAULT '',
+            model TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ok',
+            error TEXT DEFAULT '',
+            duration_ms INTEGER DEFAULT 0,
+            group_id INTEGER,
+            subscription_id INTEGER,
+            batch_index INTEGER,
+            article_count INTEGER DEFAULT 0,
+            duplicate_count INTEGER DEFAULT 0,
+            system_prompt TEXT DEFAULT '',
+            prompt TEXT DEFAULT '',
+            output TEXT DEFAULT '',
+            truncated INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_request_log_created "
+        "ON ai_request_log(created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_request_log_kind ON ai_request_log(kind)"
+    )
     # 老库迁移：translate_config 早期版本没有翻译模型列。
     tc_cols = [r[1] for r in conn.execute("PRAGMA table_info(translate_config)")]
     if tc_cols and "model" not in tc_cols:
@@ -262,6 +304,9 @@ _SUB_CONFIG_FIELDS = (
     "max_image_number",
     "interval",
     "ai_summary_enabled",
+    "ai_filter_enabled",
+    "ai_filter_prompt",
+    "ai_filter_ref_count",
     "enable_proxy",
     "stop",
     "source_group_id",
@@ -272,11 +317,18 @@ _SUB_CONFIG_FIELDS = (
 
 _SUB_SELECT = (
     "id, name, url, interval, source_group_id, cookies, black_keyword, "
-    "content_to_remove, max_image_number, ai_summary_enabled, enable_proxy, "
-    "stop, visible_in_panel, error_count, last_fetch"
+    "content_to_remove, max_image_number, ai_summary_enabled, "
+    "ai_filter_enabled, ai_filter_prompt, ai_filter_ref_count, "
+    "enable_proxy, stop, visible_in_panel, error_count, last_fetch"
 )
 
-_BOOL_SUB_FIELDS = {"ai_summary_enabled", "enable_proxy", "stop", "visible_in_panel"}
+_BOOL_SUB_FIELDS = {
+    "ai_summary_enabled",
+    "ai_filter_enabled",
+    "enable_proxy",
+    "stop",
+    "visible_in_panel",
+}
 
 
 def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
@@ -293,6 +345,9 @@ def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
         "content_to_remove": row["content_to_remove"] or "",
         "max_image_number": row["max_image_number"] or 0,
         "ai_summary_enabled": bool(row["ai_summary_enabled"]),
+        "ai_filter_enabled": bool(row["ai_filter_enabled"]),
+        "ai_filter_prompt": row["ai_filter_prompt"] or "",
+        "ai_filter_ref_count": row["ai_filter_ref_count"] or 0,
         "enable_proxy": bool(row["enable_proxy"]),
         "stop": bool(row["stop"]),
         "visible_in_panel": bool(row["visible_in_panel"]),
@@ -311,7 +366,7 @@ def _clean_sub_value(key: str, value):
         if not isinstance(value, bool):
             bad(f"{key} must be a boolean")
         return 1 if value else 0
-    if key in ("interval", "source_group_id", "max_image_number"):
+    if key in ("interval", "source_group_id", "max_image_number", "ai_filter_ref_count"):
         if isinstance(value, bool) or value is None:
             bad(f"{key} must be an integer")
         try:
@@ -324,6 +379,8 @@ def _clean_sub_value(key: str, value):
             bad("source_group_id must be positive")
         if key == "max_image_number" and num < 0:
             bad("max_image_number must be >= 0")
+        if key == "ai_filter_ref_count" and not (0 <= num <= 1000):
+            bad("ai_filter_ref_count must be between 0 and 1000")
         return num
     if not isinstance(value, str):
         bad(f"{key} must be a string")
@@ -336,6 +393,8 @@ def _clean_sub_value(key: str, value):
         return value
     if len(value) > 10000:
         bad(f"{key} is too long (max 10000 chars)")
+    if key == "ai_filter_prompt" and len(value) > 4000:
+        bad("ai_filter_prompt is too long (max 4000 chars)")
     return value
 
 
@@ -703,13 +762,16 @@ def _filter_clauses(
     clauses, params = [], []
     if view == "unread":
         clauses.append("bs.read_at IS NULL")
+        # 被 AI 判定重复（过滤）的文章不算未读。
+        clauses.append("(a.ai_filter_result IS NULL OR a.ai_filter_result = 0)")
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
         )
     elif view == "starred":
         clauses.append("bs.starred = 1")
     elif view == "filtered":
-        clauses.append("a.ai_filter_result = 0")
+        # ai_filter_result = 1 表示被 AI 判定为重复（被过滤），见 set_article_ai_filter_results。
+        clauses.append("a.ai_filter_result = 1")
     # view == "all" 不加状态条件
     # 面板视图默认隐藏 visible_in_panel=0 的订阅；订阅管理/调试可传 include_hidden。
     if not include_hidden:
@@ -768,6 +830,7 @@ def board_meta():
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+            "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + excl_sql,
             excl_params,
@@ -782,7 +845,7 @@ def board_meta():
         filtered = conn.execute(
             "SELECT COUNT(*) FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE a.ai_filter_result = 0 AND s.visible_in_panel = 1" + excl_sql,
+            "WHERE a.ai_filter_result = 1 AND s.visible_in_panel = 1" + excl_sql,
             excl_params,
         ).fetchone()[0]
         unread_by_sub = {
@@ -792,6 +855,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY a.subscription_id"
             )
@@ -803,6 +867,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY s.source_group_id"
             )
@@ -1102,6 +1167,7 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+            "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + (
                 " AND s.source_group_id NOT IN ("
@@ -1265,6 +1331,15 @@ def board_create_subscription(payload: dict = Body(...)):
         ),
         "ai_summary_enabled": _clean_sub_value(
             "ai_summary_enabled", payload.get("ai_summary_enabled", False)
+        ),
+        "ai_filter_enabled": _clean_sub_value(
+            "ai_filter_enabled", payload.get("ai_filter_enabled", False)
+        ),
+        "ai_filter_prompt": _clean_sub_value(
+            "ai_filter_prompt", payload.get("ai_filter_prompt", "") or ""
+        ),
+        "ai_filter_ref_count": _clean_sub_value(
+            "ai_filter_ref_count", payload.get("ai_filter_ref_count", 0)
         ),
         "enable_proxy": _clean_sub_value(
             "enable_proxy", payload.get("enable_proxy", False)
@@ -1460,14 +1535,8 @@ def _group_update_sets(payload: dict):
         sets.append("persona_prompt = ?")
         values.append(prompt or None)
     if "summary_model" in payload:
-        model = payload["summary_model"]
-        if not isinstance(model, str):
-            raise HTTPException(status_code=400, detail="summary_model must be a string")
-        model = model.strip()
-        if len(model) > 200:
-            raise HTTPException(status_code=400, detail="summary_model too long (max 200 chars)")
-        sets.append("summary_model = ?")
-        values.append(model or None)
+        # 已弃用：总结模型统一由 Hermes auxiliary.airss_summary 决定。
+        pass
     if not sets:
         raise HTTPException(status_code=400, detail="no editable fields provided")
     return sets, values
@@ -1716,6 +1785,322 @@ def _get_translate_settings(conn: sqlite3.Connection) -> dict:
     }
 
 
+# 与 airss/filter.py 的 DEFAULT_FILTER_PROMPT 保持一致（展板进程无法直接 import
+# 插件本体，这里存一份只读副本，仅用于面板展示）。
+DEFAULT_FILTER_PROMPT = (
+    "判断当前 RSS 文章是否与已有文章标题表达同一事件、同一新闻或高度重复主题。\n"
+    "同一主体但不同事件，以及同一事件的实质性新进展，都不算重复。\n"
+    "逐项判断每篇当前文章是否与任一已有文章重复。返回项的 id 必须是当前文章的 id，"
+    "绝不能使用已有文章的 id。每篇当前文章恰好返回一项。\n"
+    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}，不要解释。'
+)
+
+
+def _clean_ai_filter_ref_count(value, default: int = 50) -> int:
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    if num < 0:
+        return 0
+    return min(num, 1000)
+
+
+def _clean_ai_filter_batch_size(value, default: int = 0) -> int:
+    """每次请求一起判断的文章数；0 = 全部一次，参考文章不计入。"""
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    if num < 0:
+        return 0
+    return min(num, 500)
+
+
+def _aux_filter_route() -> dict:
+    """当前 Hermes auxiliary.airss_filter 路由，仅用于面板展示。"""
+    block: dict = {}
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        block = ((cfg.get("auxiliary") or {}).get("airss_filter") or {})
+    except Exception:
+        block = {}
+    if not isinstance(block, dict):
+        block = {}
+    return {
+        "provider": str(block.get("provider") or "auto").strip() or "auto",
+        "model": str(block.get("model") or "").strip(),
+        "reasoning_effort": str(block.get("reasoning_effort") or "low").strip(),
+    }
+
+
+def _default_ai_filter_settings() -> dict:
+    return {
+        "ref_count": 50,
+        "batch_size": 0,
+        "prompt": "",
+        "default_prompt": DEFAULT_FILTER_PROMPT,
+        "route": {"provider": "auto", "model": "", "reasoning_effort": "low"},
+    }
+
+
+def _get_ai_filter_settings(conn: sqlite3.Connection) -> dict:
+    """过滤的运行参数（条数/批大小/提示词）；模型与思考等级在 Hermes 辅助模型里。"""
+    ref_count = _clean_ai_filter_ref_count(
+        _get_board_config(conn, "ai_filter_ref_count"), 50
+    )
+    return {
+        "ref_count": ref_count,
+        "batch_size": _clean_ai_filter_batch_size(
+            _get_board_config(conn, "ai_filter_batch_size"), 0
+        ),
+        "prompt": (_get_board_config(conn, "ai_filter_prompt") or "").strip(),
+        "default_prompt": DEFAULT_FILTER_PROMPT,
+        "route": _aux_filter_route(),
+    }
+
+
+@router.put("/board/settings/ai-filter")
+def board_set_ai_filter_settings(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    prompt = payload.get("prompt", "")
+    if not isinstance(prompt, str):
+        raise HTTPException(status_code=400, detail="prompt must be a string")
+    prompt = prompt.strip()
+    if len(prompt) > 4000:
+        raise HTTPException(status_code=400, detail="prompt too long (max 4000 chars)")
+    ref_count = _clean_ai_filter_ref_count(payload.get("ref_count"), 50)
+    batch_size = _clean_ai_filter_batch_size(payload.get("batch_size"), 0)
+
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        _set_board_config(conn, "ai_filter_ref_count", str(ref_count))
+        _set_board_config(conn, "ai_filter_batch_size", str(batch_size))
+        _set_board_config(conn, "ai_filter_prompt", prompt or None)
+        # 旧版面板的插件级模型设置已弃用：清掉，避免误以为还在生效。
+        _set_board_config(conn, "ai_filter_model_type", None)
+        _set_board_config(conn, "ai_filter_model", None)
+        return {
+            "ok": True,
+            "ai_filter": {
+                "ref_count": ref_count,
+                "batch_size": batch_size,
+                "prompt": prompt,
+            },
+        }
+    finally:
+        conn.close()
+
+
+def _default_retention_settings() -> dict:
+    return {"article_retention_days": 30, "min_articles_per_subscription": 0}
+
+
+def _get_retention_settings(conn: sqlite3.Connection) -> dict:
+    """文章清理：按抓取时间计算，保留每个订阅源最近 N 篇不受时间影响。"""
+    try:
+        days = int(_get_board_config(conn, "article_retention_days") or 30)
+    except (TypeError, ValueError):
+        days = 30
+    try:
+        keep = int(_get_board_config(conn, "min_articles_per_subscription") or 0)
+    except (TypeError, ValueError):
+        keep = 0
+    return {
+        "article_retention_days": max(1, min(days, 3650)),
+        "min_articles_per_subscription": max(0, min(keep, 10000)),
+    }
+
+
+@router.put("/board/settings/retention")
+def board_set_retention_settings(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    try:
+        days = int(payload.get("article_retention_days", 30))
+        keep = int(payload.get("min_articles_per_subscription", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="retention values must be integers")
+    if not (1 <= days <= 3650):
+        raise HTTPException(status_code=400, detail="article_retention_days must be 1..3650")
+    if not (0 <= keep <= 10000):
+        raise HTTPException(
+            status_code=400, detail="min_articles_per_subscription must be 0..10000"
+        )
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        _set_board_config(conn, "article_retention_days", str(days))
+        _set_board_config(conn, "min_articles_per_subscription", str(keep))
+        return {
+            "ok": True,
+            "retention": {
+                "article_retention_days": days,
+                "min_articles_per_subscription": keep,
+            },
+        }
+    finally:
+        conn.close()
+
+
+def _default_ai_log_settings() -> dict:
+    return {"enabled": True, "retention_days": 7, "max_entries": 500}
+
+
+def _get_ai_log_settings(conn: sqlite3.Connection) -> dict:
+    raw_enabled = _get_board_config(conn, "ai_log_enabled")
+    enabled = str(raw_enabled or "").strip().lower() not in ("0", "false", "off", "no")
+    try:
+        days = int(_get_board_config(conn, "ai_log_retention_days") or 7)
+    except (TypeError, ValueError):
+        days = 7
+    try:
+        max_entries = int(_get_board_config(conn, "ai_log_max_entries") or 500)
+    except (TypeError, ValueError):
+        max_entries = 500
+    return {
+        "enabled": enabled,
+        "retention_days": max(1, min(days, 3650)),
+        "max_entries": max(0, min(max_entries, 20000)),
+    }
+
+
+@router.put("/board/settings/ai-log")
+def board_set_ai_log_settings(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    enabled = payload.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="enabled must be a boolean")
+    try:
+        days = int(payload.get("retention_days", 7))
+        max_entries = int(payload.get("max_entries", 500))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="retention_days/max_entries must be integers")
+    if not (1 <= days <= 3650):
+        raise HTTPException(status_code=400, detail="retention_days must be 1..3650")
+    if not (0 <= max_entries <= 20000):
+        raise HTTPException(status_code=400, detail="max_entries must be 0..20000")
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        _set_board_config(conn, "ai_log_enabled", "1" if enabled else "0")
+        _set_board_config(conn, "ai_log_retention_days", str(days))
+        _set_board_config(conn, "ai_log_max_entries", str(max_entries))
+        return {
+            "ok": True,
+            "ai_log": {
+                "enabled": enabled,
+                "retention_days": days,
+                "max_entries": max_entries,
+            },
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# AI 请求日志（面板「AI 日志」页）：只读 ai_request_log，不碰其它表。
+# ---------------------------------------------------------------------------
+
+@router.get("/board/ai-logs")
+def board_ai_logs(
+    kind: str = "",
+    q: str = "",
+    limit: int = 50,
+    offset: int = 0,
+):
+    conn = _connect()
+    if conn is None:
+        return {"available": False, "items": [], "total": 0}
+    where, params = [], []
+    if kind in ("summary", "filter"):
+        where.append("l.kind = ?")
+        params.append(kind)
+    q = (q or "").strip()
+    if q:
+        where.append(
+            "(l.model LIKE ? OR l.provider LIKE ? OR l.error LIKE ? "
+            "OR l.output LIKE ? OR l.system_prompt LIKE ?)"
+        )
+        params.extend(["%" + q + "%"] * 5)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    try:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM ai_request_log l" + clause, params
+        ).fetchone()[0]
+        rows = conn.execute(
+            """
+            SELECT l.id, l.created_at, l.kind, l.provider, l.model, l.status,
+                   l.error, l.duration_ms, l.group_id, l.subscription_id,
+                   l.batch_index, l.article_count, l.duplicate_count, l.truncated,
+                   g.name AS group_name, s.name AS subscription_name
+            FROM ai_request_log l
+            LEFT JOIN groups g ON g.id = l.group_id
+            LEFT JOIN subscriptions s ON s.id = l.subscription_id
+            """
+            + clause
+            + " ORDER BY l.id DESC LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+        return {
+            "available": True,
+            "items": [dict(r) for r in rows],
+            "total": total,
+        }
+    except sqlite3.Error as exc:
+        return {"available": False, "error": str(exc), "items": [], "total": 0}
+    finally:
+        conn.close()
+
+
+@router.get("/board/ai-logs/{log_id}")
+def board_ai_log_detail(log_id: int):
+    conn = _connect()
+    if conn is None:
+        return {"available": False}
+    try:
+        row = conn.execute(
+            """
+            SELECT l.*, g.name AS group_name, s.name AS subscription_name
+            FROM ai_request_log l
+            LEFT JOIN groups g ON g.id = l.group_id
+            LEFT JOIN subscriptions s ON s.id = l.subscription_id
+            WHERE l.id = ?
+            """,
+            (log_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="ai log not found")
+        item = dict(row)
+        item["available"] = True
+        return item
+    finally:
+        conn.close()
+
+
+@router.delete("/board/ai-logs")
+def board_clear_ai_logs():
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        cur = conn.execute("DELETE FROM ai_request_log")
+        conn.commit()
+        return {"ok": True, "deleted": cur.rowcount or 0}
+    finally:
+        conn.close()
+
+
 @router.get("/board/settings")
 def board_settings():
     conn = _connect()
@@ -1726,6 +2111,9 @@ def board_settings():
             "summary_prompt": "",
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
+            "ai_filter": _default_ai_filter_settings(),
+            "retention": _default_retention_settings(),
+            "ai_log": _default_ai_log_settings(),
         }
     try:
         return {
@@ -1733,6 +2121,9 @@ def board_settings():
             "summary_prompt": (_get_board_config(conn, "summary_prompt") or "").strip(),
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": _get_translate_settings(conn),
+            "ai_filter": _get_ai_filter_settings(conn),
+            "retention": _get_retention_settings(conn),
+            "ai_log": _get_ai_log_settings(conn),
         }
     except sqlite3.Error as exc:
         return {
@@ -1741,6 +2132,9 @@ def board_settings():
             "summary_prompt": "",
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
+            "ai_filter": _default_ai_filter_settings(),
+            "retention": _default_retention_settings(),
+            "ai_log": _default_ai_log_settings(),
         }
     finally:
         conn.close()
@@ -1798,6 +2192,7 @@ def _reader_counts(conn: sqlite3.Connection, sub_id: int):
         "SELECT COUNT(*) FROM articles a "
         "LEFT JOIN board_state bs ON bs.article_id = a.id "
         "WHERE a.subscription_id = ? AND bs.read_at IS NULL "
+        "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
         "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)",
         (sub_id,),
     ).fetchone()[0]
@@ -1874,6 +2269,7 @@ def list_subscriptions(include_hidden: bool = False):
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE bs.read_at IS NULL "
+                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
                 + (" AND s.visible_in_panel = 1" if not include_hidden else "")
                 + " GROUP BY a.subscription_id"
@@ -2002,6 +2398,7 @@ def list_articles(
         clauses.append("s.visible_in_panel = 1")
     if unread_only:
         clauses.append("bs.read_at IS NULL")
+        clauses.append("(a.ai_filter_result IS NULL OR a.ai_filter_result = 0)")
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
         )

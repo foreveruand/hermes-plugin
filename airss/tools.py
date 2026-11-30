@@ -81,14 +81,6 @@ RSS_GROUP_SCHEMA = _schema(
             "type": "string",
             "description": "Custom system prompt for AI digests generated for this group.",
         },
-        "summary_model": {
-            "type": "string",
-            "description": (
-                "Model override for this group's AI digests. Only the model name is "
-                "overridden; provider/base URL/API key still come from the global config. "
-                "Empty string clears the override."
-            ),
-        },
     },
     required=["action"],
 )
@@ -161,7 +153,7 @@ RSS_SUBSCRIBER_SCHEMA = _schema(
         },
         "config": {
             "type": "object",
-            "description": "Personal config options: only_title, only_pic, enable_spoiler, stop, black_keyword, white_keyword, ai_filter_enabled.",
+            "description": "Personal config options: only_title, only_pic, enable_spoiler, stop, black_keyword, white_keyword.",
         },
     },
     required=["action", "subscription_id"],
@@ -228,6 +220,9 @@ class AirssToolHandlers:
                     "stop": sub.stop,
                     "black_keyword": sub.black_keyword,
                     "ai_summary_enabled": sub.ai_summary_enabled,
+                    "ai_filter_enabled": sub.ai_filter_enabled,
+                    "ai_filter_prompt": sub.ai_filter_prompt or "",
+                    "ai_filter_ref_count": sub.ai_filter_ref_count,
                     "enable_proxy": sub.enable_proxy,
                 },
             }
@@ -268,10 +263,10 @@ class AirssToolHandlers:
                 return {"success": False, "error": "key is required for set_config"}
 
             # Cast value appropriately
-            if key in ["stop", "ai_summary_enabled", "enable_proxy"]:
+            if key in ["stop", "ai_summary_enabled", "ai_filter_enabled", "enable_proxy"]:
                 val_bool = str(value).lower() in ("true", "1", "yes", "on")
                 await self.db.update_subscription_global_config(sub_id, key, val_bool)
-            elif key in ["interval", "source_group_id", "max_image_number"]:
+            elif key in ["interval", "source_group_id", "max_image_number", "ai_filter_ref_count"]:
                 val_int = int(value) if value is not None else 0
                 await self.db.update_subscription_global_config(sub_id, key, val_int)
             else:
@@ -296,7 +291,6 @@ class AirssToolHandlers:
                         "name": g.name,
                         "schedules": g.schedules,
                         "persona_prompt": g.persona_prompt,
-                        "summary_model": g.summary_model,
                     }
                     for g in groups
                 ],
@@ -306,12 +300,10 @@ class AirssToolHandlers:
             name = kwargs.get("name") or "New Group"
             schedules = kwargs.get("schedules") or []
             persona_prompt = kwargs.get("persona_prompt")
-            summary_model = kwargs.get("summary_model")
             new_group = RSSGroup(
                 name=name,
                 schedules=schedules,
                 persona_prompt=persona_prompt,
-                summary_model=(str(summary_model).strip() or None) if summary_model else None,
             )
             new_id = await self.db.add_group(new_group)
             return {"success": True, "group_id": new_id, "name": name}
@@ -329,7 +321,6 @@ class AirssToolHandlers:
                     "name": group.name,
                     "schedules": group.schedules,
                     "persona_prompt": group.persona_prompt,
-                    "summary_model": group.summary_model,
                 },
             }
 
@@ -350,11 +341,7 @@ class AirssToolHandlers:
                 group.schedules = kwargs["schedules"]
             if "persona_prompt" in kwargs:
                 group.persona_prompt = kwargs["persona_prompt"]
-            if "summary_model" in kwargs:
-                model = str(kwargs["summary_model"] or "").strip()
-                if len(model) > 200:
-                    return {"success": False, "error": "summary_model too long (max 200 chars)"}
-                group.summary_model = model or None
+            # summary_model 已弃用：总结模型统一由 Hermes auxiliary.airss_summary 决定。
             await self.db.update_group(group)
             return {"success": True, "message": f"Group {group_id} updated"}
 

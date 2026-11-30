@@ -21,6 +21,9 @@ GLOBAL_CONFIGURABLE_FIELDS = [
     "max_image_number",
     "interval",
     "ai_summary_enabled",
+    "ai_filter_enabled",
+    "ai_filter_prompt",
+    "ai_filter_ref_count",
     "enable_proxy",
     "stop",
     "source_group_id",
@@ -43,6 +46,10 @@ class RSSSubscription:
     content_to_remove: Optional[str] = None  # regex pattern to remove from content
     max_image_number: int = 0  # 0 = unlimited
     ai_summary_enabled: bool = False  # True = aggregate in digest, False = send individually
+    # AI 主题去重过滤（订阅源级，取代原来的个人配置开关）
+    ai_filter_enabled: bool = False
+    ai_filter_prompt: Optional[str] = None  # 该订阅源的过滤提示词，留空用全局默认
+    ai_filter_ref_count: int = 0  # 参考文章数量，0 = 用全局默认
     enable_proxy: bool = False
     stop: bool = False
 
@@ -123,7 +130,6 @@ PERSONAL_CONFIG_KEYS = {
     "stop": False,  # Pause subscription for this subscriber
     "black_keyword": "",  # Keyword filter
     "white_keyword": "",  # Keyword allowlist filter
-    "ai_filter_enabled": False,  # AI topic duplicate filtering
 }
 
 # Config number to name mapping for interactive selection
@@ -141,7 +147,6 @@ CONFIG_NUMBER_MAP = {
     "⑪": "source_group_id",
     "⑫": "black_keyword",
     "⑬": "white_keyword",
-    "⑭": "ai_filter_enabled",
 }
 
 # Config name to number mapping
@@ -153,7 +158,6 @@ CONFIG_NAME_MAP = {
     "stop": "⑤",
     "black_keyword": "⑥",
     "white_keyword": "⑬",
-    "ai_filter_enabled": "⑭",
     "interval": "⑦",
     "max_image_number": "⑧",
     "ai_summary_enabled": "⑨",
@@ -175,10 +179,9 @@ CONFIG_DESCRIPTIONS = {
     "black_keyword_personal": "⑥ 关键词黑名单 - 当前: {value}",
     "black_keyword_global": "⑫ 关键词黑名单（全局）- 当前: {value}",
     "white_keyword": "⑬ 关键词白名单 - 当前: {value}",
-    "ai_filter_enabled": "⑭ AI筛选过滤 - 当前: {value}",
 }
 
-PERSONAL_CONFIG_NUMBERS = ["①", "②", "③", "④", "⑤", "⑥", "⑬", "⑭"]
+PERSONAL_CONFIG_NUMBERS = ["①", "②", "③", "④", "⑤", "⑥", "⑬"]
 GLOBAL_CONFIG_NUMBERS = ["⑦", "⑧", "⑨", "⑩", "⑪", "⑫"]
 
 

@@ -266,18 +266,9 @@ def test_group_crud_and_delete_guard(api, tmp_path):
     names = {g["id"]: g["name"] for g in api.board_meta()["groups"]}
     assert names[group_id] == "改名分组"
 
-    api.board_update_group(group_id, {"summary_model": " gpt-4.1-mini "})
-    summary = api.board_summary_config()
-    row = [g for g in summary["groups"] if g["id"] == group_id][0]
-    assert row["summary_model"] == "gpt-4.1-mini"
-
-    api.board_update_group(group_id, {"summary_model": ""})
-    summary = api.board_summary_config()
-    row = [g for g in summary["groups"] if g["id"] == group_id][0]
-    assert row["summary_model"] == ""
-
+    # summary_model 已弃用：只剩它时视为没有可编辑字段。
     with pytest.raises(api.HTTPException) as exc:
-        api.board_update_group(group_id, {"summary_model": 123})
+        api.board_update_group(group_id, {"summary_model": "gpt-4.1-mini"})
     assert exc.value.status_code == 400
 
     with pytest.raises(api.HTTPException) as exc:
@@ -1217,3 +1208,39 @@ def test_content_cover_and_poster(api, tmp_path, monkeypatch):
     assert calls == []
     assert api.board_item_cover(vid)["cached"] is True
     assert calls == []
+
+
+def test_filtered_view_uses_duplicate_flag(api, tmp_path):
+    """ai_filter_result=1 才是被 AI 判定重复（过滤），0 表示未重复。"""
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE articles SET ai_filter_result = 1 WHERE id = 1")
+    conn.execute("UPDATE articles SET ai_filter_result = 0 WHERE id = 2")
+    conn.commit()
+    conn.close()
+
+    filtered = api.board_items(view="filtered")
+    assert [item["title"] for item in filtered["items"]] == ["已推送文章"]
+    assert api.board_meta()["counts"]["filtered"] == 1
+
+
+def test_filtered_articles_are_not_unread(api, tmp_path):
+    """被 AI 判定重复的文章不再计入未读视图与未读计数。"""
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE articles SET ai_filter_result = 1 WHERE id = 2")
+    conn.commit()
+    conn.close()
+
+    assert api.board_items(view="unread")["items"] == []
+    meta = api.board_meta()
+    assert meta["counts"]["unread"] == 0
+    assert meta["subscriptions"][0]["unread"] == 0
+    # 「已过滤」视图仍然能看到它
+    assert [i["title"] for i in api.board_items(view="filtered")["items"]] == ["未推送文章"]

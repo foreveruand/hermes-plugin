@@ -220,8 +220,8 @@ def test_validate_digest_rules():
 
 
 @pytest.mark.asyncio
-async def test_group_summary_model_overrides_only_model(tmp_path):
-    """分组总结模型只覆盖模型名，provider 仍沿用插件全局配置。"""
+async def test_summary_model_selection_is_deprecated(tmp_path):
+    """总结模型统一走 Hermes aux task：插件不再传 provider/model 覆盖。"""
     db = Database(tmp_path / "test_digest_model.db")
     await db.init_db()
     group = RSSGroup(id=2, name="Tech Group", summary_model="group-model-x")
@@ -233,22 +233,10 @@ async def test_group_summary_model_overrides_only_model(tmp_path):
     service = DigestService(db, config, llm_facade=facade)
 
     await service.generate_digest(_articles(), group_id=2)
-    assert facade.calls[-1]["provider"] == "myprov"
-    assert facade.calls[-1]["model"] == "group-model-x"
+    assert "provider" not in facade.calls[-1]
+    assert "model" not in facade.calls[-1]
 
-    # 清除覆盖后回到全局配置里的模型
-    group = await db.get_group(2)
-    group.summary_model = None
-    await db.update_group(group)
-    await service.generate_digest(_articles(), group_id=2)
-    assert facade.calls[-1]["provider"] == "myprov"
-    assert facade.calls[-1]["model"] == "global-model"
-
-    # 单篇总结同样走分组模型
-    group = await db.get_group(2)
-    group.summary_model = "single-model-y"
-    await db.update_group(group)
     await service.generate_single_summary(_articles()[0], group_id=2)
-    assert facade.calls[-1]["model"] == "single-model-y"
+    assert "model" not in facade.calls[-1]
 
     await db.close()

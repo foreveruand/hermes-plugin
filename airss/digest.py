@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any, Callable, List, Optional, Tuple
 
+from .ailog import log_ai_request
 from .config import AIRSSConfig
 from .database import Database
 from .models import RSSArticle, RSSGroup
@@ -49,11 +50,15 @@ class DigestService:
         config: AIRSSConfig,
         llm_facade: Optional[Any] = None,
         llm_caller: Optional[Callable] = None,
+        aux_task: Optional[str] = None,
     ):
         self.db = db
         self.config = config
         self.llm_facade = llm_facade
         self.llm_caller = llm_caller
+        # Hermes 辅助模型任务名：思考等级（reasoning_effort）等策略由
+        # auxiliary.<task> 配置决定，插件不自行实现。None = 直接走主模型。
+        self.aux_task = aux_task
 
     def _get_ai_config(self) -> dict:
         return self.config.ai_config
@@ -85,19 +90,6 @@ class DigestService:
         if PURE_INDUCTION_SUFFIX.strip() in persona:
             return persona
         return persona + PURE_INDUCTION_SUFFIX
-
-    async def _get_group_summary_model(self, group_id: int) -> Optional[str]:
-        """分组总结模型覆盖；只覆盖模型名，provider / baseurl / apikey 不动。
-
-        优先级与提示词一致：分组覆盖 > 插件全局配置（ai_provider 的模型段 /
-        ai_model）。都没配置时返回 None，由 _call_llm 走宿主默认模型。
-        """
-        try:
-            group = await self.db.get_group(group_id)
-        except Exception:
-            return None
-        model = (group.summary_model or "").strip() if group else ""
-        return model or None
 
     @staticmethod
     def _truncate(text: str, limit: int) -> str:
@@ -313,18 +305,39 @@ class DigestService:
         prompt: str,
         system_prompt: str,
         max_tokens: int,
-        model_override: Optional[str] = None,
+        log_meta: Optional[dict] = None,
     ) -> Tuple[str, Optional[str]]:
+        log_meta = log_meta or {}
+        started = time.monotonic()
         if self.llm_caller:
-            if model_override:
-                logger.debug(
-                    "llm_caller path ignores group summary model override: %s",
-                    model_override,
+            try:
+                result = await self.llm_caller(
+                    prompt=prompt, system_prompt=system_prompt, max_tokens=max_tokens
                 )
-            result = await self.llm_caller(
-                prompt=prompt, system_prompt=system_prompt, max_tokens=max_tokens
+            except Exception as exc:
+                await log_ai_request(
+                    self.db,
+                    kind="summary",
+                    status="error",
+                    error=str(exc),
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    system_prompt=system_prompt,
+                    prompt=prompt,
+                    **log_meta,
+                )
+                raise
+            text, finish = self._extract_result(result)
+            await log_ai_request(
+                self.db,
+                kind="summary",
+                status="ok",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                system_prompt=system_prompt,
+                prompt=prompt,
+                output=text,
+                **log_meta,
             )
-            return self._extract_result(result)
+            return text, finish
         if self.llm_facade and hasattr(self.llm_facade, "acomplete"):
             try:
                 from agent.secret_scope import _SECRET_SCOPE, set_secret_scope, build_profile_secret_scope
@@ -340,39 +353,47 @@ class DigestService:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
 
-            ai_cfg = self._get_ai_config()
-            raw_provider = str(ai_cfg.get("ai_provider") or "").strip()
-            raw_model = str(ai_cfg.get("ai_model") or "").strip()
-
-            provider = None
-            model = None
-            if raw_provider:
-                if "/" in raw_provider:
-                    p_part, m_part = raw_provider.split("/", 1)
-                    provider = p_part.strip() or None
-                    model = m_part.strip() or None
-                else:
-                    provider = raw_provider
-            if raw_model:
-                model = raw_model
-            # 分组级覆盖：只换模型名，provider 与鉴权仍沿用全局配置。
-            if model_override:
-                model = model_override
-
-            timeout = float(ai_cfg.get("ai_timeout", 240.0) or 240.0)
-
-            call_kwargs = {
+            call_kwargs: Dict[str, Any] = {
                 "messages": messages,
                 "max_tokens": max_tokens,
-                "timeout": timeout,
             }
-            if provider:
-                call_kwargs["provider"] = provider
-            if model:
-                call_kwargs["model"] = model
+            if self.aux_task:
+                # 模型、provider、思考等级与超时统一由 Hermes
+                # auxiliary.<task> 决定，插件不传覆盖。
+                call_kwargs["task"] = self.aux_task
+            else:
+                call_kwargs["timeout"] = float(
+                    self._get_ai_config().get("ai_timeout", 240.0) or 240.0
+                )
 
-            result = await self.llm_facade.acomplete(**call_kwargs)
-            return self._extract_result(result)
+            try:
+                result = await self.llm_facade.acomplete(**call_kwargs)
+            except Exception as exc:
+                await log_ai_request(
+                    self.db,
+                    kind="summary",
+                    status="error",
+                    error=str(exc),
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    system_prompt=system_prompt,
+                    prompt=prompt,
+                    **log_meta,
+                )
+                raise
+            text, finish = self._extract_result(result)
+            await log_ai_request(
+                self.db,
+                kind="summary",
+                provider=str(getattr(result, "provider", "") or ""),
+                model=str(getattr(result, "model", "") or ""),
+                status="ok",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                system_prompt=system_prompt,
+                prompt=prompt,
+                output=text,
+                **log_meta,
+            )
+            return text, finish
         raise RuntimeError("No LLM caller or facade configured.")
 
     async def generate_digest(
@@ -429,14 +450,12 @@ class DigestService:
             return self._generate_fallback(trimmed, fallback_msg), len(trimmed)
 
         system_prompt = await self._get_group_system_prompt(group_id)
-        summary_model = await self._get_group_summary_model(group_id)
         logger.debug(
-            "Calling digest LLM: group_id=%s articles=%d prompt_tokens~%d max_output_tokens=%d model=%s",
+            "Calling digest LLM: group_id=%s articles=%d prompt_tokens~%d max_output_tokens=%d route=aux_task",
             group_id,
             len(trimmed),
             self._count_tokens(prompt),
             max_output_tokens,
-            summary_model or "global",
         )
 
         try:
@@ -444,7 +463,7 @@ class DigestService:
                 prompt=prompt,
                 system_prompt=system_prompt,
                 max_tokens=max_output_tokens,
-                model_override=summary_model,
+                log_meta={"group_id": group_id, "article_count": len(trimmed)},
             )
             cleaned = self._clean_digest(digest)
             ok, reason = self.validate_digest(cleaned, finish_reason)
@@ -484,7 +503,6 @@ class DigestService:
             article.id,
         )
         system_prompt = await self._get_group_system_prompt(group_id)
-        summary_model = await self._get_group_summary_model(group_id)
         prompt = (
             "请用简明扼要的 1-2 句话总结以下文章要点：\n\n"
             f"标题: {article.title}\n\n"
@@ -496,7 +514,6 @@ class DigestService:
                 prompt=prompt,
                 system_prompt=system_prompt,
                 max_tokens=500,
-                model_override=summary_model,
             )
             cleaned = self._clean_digest(summary)
             if not cleaned or self._is_truncated(cleaned, finish_reason):

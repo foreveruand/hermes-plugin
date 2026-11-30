@@ -107,6 +107,50 @@ class Database:
             )
             """
         )
+        # article_covers：面板解析出的封面/嵌入播放器缓存；清理文章时也要一起删。
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS article_covers (
+                article_id INTEGER PRIMARY KEY,
+                image_url TEXT,
+                status TEXT,
+                embed_url TEXT,
+                fetched_at TEXT
+            )
+            """
+        )
+        # ai_request_log：AI 总结 / 过滤的请求与响应，供面板「AI 日志」查看。
+        # 由 airss 本体写入，面板只读；不记录 API Key 与请求头。
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_request_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                provider TEXT DEFAULT '',
+                model TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ok',
+                error TEXT DEFAULT '',
+                duration_ms INTEGER DEFAULT 0,
+                group_id INTEGER,
+                subscription_id INTEGER,
+                batch_index INTEGER,
+                article_count INTEGER DEFAULT 0,
+                duplicate_count INTEGER DEFAULT 0,
+                system_prompt TEXT DEFAULT '',
+                prompt TEXT DEFAULT '',
+                output TEXT DEFAULT '',
+                truncated INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_request_log_created "
+            "ON ai_request_log(created_at DESC)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_request_log_kind ON ai_request_log(kind)"
+        )
         await conn.commit()
         cursor = await conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='subscriptions'")
         if await cursor.fetchone():
@@ -131,6 +175,21 @@ class Database:
                     "ADD COLUMN visible_in_panel INTEGER NOT NULL DEFAULT 1"
                 )
                 await conn.commit()
+            # 老库迁移：订阅源级 AI 过滤配置（原为订阅者个人配置）。
+            for col, col_def in [
+                ("ai_filter_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("ai_filter_prompt", "TEXT DEFAULT NULL"),
+                ("ai_filter_ref_count", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                cursor = await conn.execute(
+                    "SELECT name FROM pragma_table_info('subscriptions') WHERE name = ?",
+                    (col,),
+                )
+                if not await cursor.fetchone():
+                    await conn.execute(
+                        f"ALTER TABLE subscriptions ADD COLUMN {col} {col_def}"
+                    )
+                    await conn.commit()
             self._initialized = True
             return
         await conn.executescript(
@@ -145,6 +204,9 @@ class Database:
                 content_to_remove TEXT DEFAULT NULL,
                 max_image_number INTEGER DEFAULT 0,
                 ai_summary_enabled INTEGER DEFAULT 0,
+                ai_filter_enabled INTEGER NOT NULL DEFAULT 0,
+                ai_filter_prompt TEXT DEFAULT NULL,
+                ai_filter_ref_count INTEGER NOT NULL DEFAULT 0,
                 enable_proxy INTEGER DEFAULT 0,
                 stop INTEGER DEFAULT 0,
                 error_count INTEGER DEFAULT 0,
@@ -300,9 +362,11 @@ class Database:
                 """
                 INSERT INTO subscriptions (
                     name, url, interval, source_group_id, cookies, black_keyword,
-                    content_to_remove, max_image_number, ai_summary_enabled, enable_proxy, stop
+                    content_to_remove, max_image_number, ai_summary_enabled,
+                    ai_filter_enabled, ai_filter_prompt, ai_filter_ref_count,
+                    enable_proxy, stop
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sub.name,
@@ -314,6 +378,9 @@ class Database:
                     sub.content_to_remove,
                     sub.max_image_number,
                     1 if sub.ai_summary_enabled else 0,
+                    1 if sub.ai_filter_enabled else 0,
+                    (sub.ai_filter_prompt or "").strip() or None,
+                    max(0, int(sub.ai_filter_ref_count or 0)),
                     1 if sub.enable_proxy else 0,
                     1 if sub.stop else 0,
                 ),
@@ -333,6 +400,15 @@ class Database:
             content_to_remove=row["content_to_remove"],
             max_image_number=row["max_image_number"] or 0,
             ai_summary_enabled=bool(row["ai_summary_enabled"]),
+            ai_filter_enabled=bool(row["ai_filter_enabled"])
+            if "ai_filter_enabled" in row.keys()
+            else False,
+            ai_filter_prompt=row["ai_filter_prompt"]
+            if "ai_filter_prompt" in row.keys()
+            else None,
+            ai_filter_ref_count=(row["ai_filter_ref_count"] or 0)
+            if "ai_filter_ref_count" in row.keys()
+            else 0,
             enable_proxy=bool(row["enable_proxy"]),
             stop=bool(row["stop"]),
             error_count=row["error_count"] or 0,
@@ -368,7 +444,9 @@ class Database:
                 UPDATE subscriptions SET
                     name = ?, url = ?, interval = ?, source_group_id = ?,
                     cookies = ?, black_keyword = ?, content_to_remove = ?,
-                    max_image_number = ?, ai_summary_enabled = ?, enable_proxy = ?, stop = ?,
+                    max_image_number = ?, ai_summary_enabled = ?,
+                    ai_filter_enabled = ?, ai_filter_prompt = ?, ai_filter_ref_count = ?,
+                    enable_proxy = ?, stop = ?,
                     error_count = ?, last_fetch = ?, etag = ?, last_modified = ?
                 WHERE id = ?
                 """,
@@ -382,6 +460,9 @@ class Database:
                     sub.content_to_remove,
                     sub.max_image_number,
                     1 if sub.ai_summary_enabled else 0,
+                    1 if sub.ai_filter_enabled else 0,
+                    (sub.ai_filter_prompt or "").strip() or None,
+                    max(0, int(sub.ai_filter_ref_count or 0)),
                     1 if sub.enable_proxy else 0,
                     1 if sub.stop else 0,
                     sub.error_count,
@@ -492,6 +573,35 @@ class Database:
                 (subscription_id, content_hash),
             )
             return await cursor.fetchone() is not None
+
+    async def get_unchecked_articles(
+        self, subscription_id: int, limit: int = 50, exclude_ids: Optional[List[int]] = None
+    ) -> List[RSSArticle]:
+        """该订阅里还没跑过 AI 判定的文章，按抓取时间倒序（用于补跑积压）。"""
+        if limit <= 0:
+            return []
+        async with self._acquire() as conn:
+            params: List[Any] = [subscription_id]
+            exclude_clause = ""
+            if exclude_ids:
+                placeholders = ",".join("?" * len(exclude_ids))
+                exclude_clause = f"AND id NOT IN ({placeholders})"
+                params.extend(exclude_ids)
+            params.append(limit)
+            cursor = await conn.execute(
+                f"""
+                SELECT * FROM articles
+                WHERE subscription_id = ?
+                AND ai_filter_result IS NULL
+                AND title IS NOT NULL AND title != ''
+                {exclude_clause}
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            rows = await cursor.fetchall()
+            return [self._row_to_article(row) for row in rows]
 
     async def get_unsent_articles(self, subscription_id: int) -> List[RSSArticle]:
         async with self._acquire() as conn:
@@ -854,35 +964,236 @@ class Database:
             rows = await cursor.fetchall()
             return [(int(r["id"]), str(r["title"])) for r in rows]
 
-    # ==================== Cleanup Operations ====================
+    async def get_group_ai_filter_candidates(
+        self, group_id: int, exclude_article_ids: List[int], limit: int = 50
+    ) -> List[Tuple[int, str]]:
+        """同分组内、最近的参考文章（用于 AI 主题去重）。
 
-    async def cleanup_old_articles(self, retention_days: int = 30) -> int:
-        cutoff = self._retention_cutoff(retention_days).isoformat()
+        只取该分组订阅源下的文章，不跨分组；按 fetched_at 倒序取 limit 条。
+        已判定为重复（ai_filter_result=1）的文章不再作为参考。
+        """
+        if limit <= 0:
+            return []
         async with self._acquire() as conn:
-            await conn.execute(
-                """
-                DELETE FROM article_sent
-                WHERE article_id IN (
-                    SELECT id FROM articles
-                    WHERE COALESCE(published_at, fetched_at) < ?
-                )
-                """,
-                (cutoff,),
-            )
-            for table in ("article_notes", "article_translations"):
-                await conn.execute(
-                    f"""
-                    DELETE FROM {table}
-                    WHERE article_id IN (
-                        SELECT id FROM articles
-                        WHERE COALESCE(published_at, fetched_at) < ?
-                    )
-                    """,
-                    (cutoff,),
-                )
+            params: List[Any] = [group_id]
+            exclude_clause = ""
+            if exclude_article_ids:
+                placeholders = ",".join("?" * len(exclude_article_ids))
+                exclude_clause = f"AND a.id NOT IN ({placeholders})"
+                params.extend(exclude_article_ids)
+            params.append(limit)
             cursor = await conn.execute(
-                "DELETE FROM articles WHERE COALESCE(published_at, fetched_at) < ?",
-                (cutoff,),
+                f"""
+                SELECT a.id, a.title FROM articles a
+                JOIN subscriptions s ON s.id = a.subscription_id
+                WHERE s.source_group_id = ?
+                AND a.title IS NOT NULL AND a.title != ''
+                AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0)
+                {exclude_clause}
+                ORDER BY a.fetched_at DESC, a.id DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            rows = await cursor.fetchall()
+            return [(int(r["id"]), str(r["title"])) for r in rows]
+
+    # ==================== AI Request Log Operations ====================
+
+    async def add_ai_request_log(
+        self,
+        *,
+        kind: str,
+        created_at: str,
+        provider: str = "",
+        model: str = "",
+        status: str = "ok",
+        error: str = "",
+        duration_ms: int = 0,
+        group_id: Optional[int] = None,
+        subscription_id: Optional[int] = None,
+        batch_index: Optional[int] = None,
+        article_count: int = 0,
+        duplicate_count: int = 0,
+        system_prompt: str = "",
+        prompt: str = "",
+        output: str = "",
+        truncated: bool = False,
+    ) -> int:
+        async with self._acquire() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO ai_request_log (
+                    created_at, kind, provider, model, status, error, duration_ms,
+                    group_id, subscription_id, batch_index, article_count,
+                    duplicate_count, system_prompt, prompt, output, truncated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    created_at, kind, provider, model, status, error, int(duration_ms),
+                    group_id, subscription_id, batch_index, int(article_count),
+                    int(duplicate_count), system_prompt, prompt, output,
+                    1 if truncated else 0,
+                ),
             )
             await conn.commit()
-            return cursor.rowcount
+            return cursor.lastrowid or 0
+
+    async def list_ai_request_logs(
+        self,
+        kind: Optional[str] = None,
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[dict], int]:
+        """列表只返回元信息，不拉大字段；详情用 get_ai_request_log。"""
+        where, params = [], []
+        if kind in ("summary", "filter"):
+            where.append("l.kind = ?")
+            params.append(kind)
+        if q:
+            where.append(
+                "(l.model LIKE ? OR l.provider LIKE ? OR l.error LIKE ? "
+                "OR l.output LIKE ? OR l.system_prompt LIKE ?)"
+            )
+            like = f"%{q}%"
+            params.extend([like] * 5)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        async with self._acquire() as conn:
+            total = (
+                await (
+                    await conn.execute(
+                        "SELECT COUNT(*) FROM ai_request_log l" + clause, params
+                    )
+                ).fetchone()
+            )[0]
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT l.id, l.created_at, l.kind, l.provider, l.model, l.status,
+                           l.error, l.duration_ms, l.group_id, l.subscription_id,
+                           l.batch_index, l.article_count, l.duplicate_count, l.truncated,
+                           g.name AS group_name, s.name AS subscription_name
+                    FROM ai_request_log l
+                    LEFT JOIN groups g ON g.id = l.group_id
+                    LEFT JOIN subscriptions s ON s.id = l.subscription_id
+                    """
+                    + clause
+                    + " ORDER BY l.id DESC LIMIT ? OFFSET ?",
+                    params + [max(1, min(int(limit), 200)), max(0, int(offset))],
+                )
+            ).fetchall()
+            return [dict(r) for r in rows], int(total)
+
+    async def get_ai_request_log(self, log_id: int) -> Optional[dict]:
+        async with self._acquire() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    SELECT l.*, g.name AS group_name, s.name AS subscription_name
+                    FROM ai_request_log l
+                    LEFT JOIN groups g ON g.id = l.group_id
+                    LEFT JOIN subscriptions s ON s.id = l.subscription_id
+                    WHERE l.id = ?
+                    """,
+                    (log_id,),
+                )
+            ).fetchone()
+            return dict(row) if row else None
+
+    async def delete_ai_request_logs(self) -> int:
+        async with self._acquire() as conn:
+            cursor = await conn.execute("DELETE FROM ai_request_log")
+            await conn.commit()
+            return cursor.rowcount or 0
+
+    async def cleanup_ai_request_logs(
+        self, retention_days: int = 7, max_entries: int = 500
+    ) -> int:
+        """按时间和条数双上限清理日志：超过天数的删除，再裁到最近 max_entries 条。"""
+        deleted = 0
+        cutoff = self._retention_cutoff(max(1, int(retention_days))).isoformat()
+        async with self._acquire() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM ai_request_log WHERE created_at IS NOT NULL AND created_at < ?",
+                (cutoff,),
+            )
+            deleted += cursor.rowcount or 0
+            if int(max_entries) > 0:
+                cursor = await conn.execute(
+                    """
+                    DELETE FROM ai_request_log
+                    WHERE id NOT IN (
+                        SELECT id FROM ai_request_log ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (int(max_entries),),
+                )
+                deleted += cursor.rowcount or 0
+            await conn.commit()
+        return deleted
+
+    # ==================== Cleanup Operations ====================
+
+    async def cleanup_old_articles(
+        self, retention_days: int = 30, keep_min_articles: int = 0
+    ) -> int:
+        """清理旧文章。
+
+        两个条件同时满足才删除：
+          1) 抓取时间早于 retention_days（用 fetched_at，不用 published_at——
+             新抓到的旧视频/旧文章不会因为发布时间早而被立刻删掉）；
+          2) 该订阅源内比它更新的文章数已达到 keep_min_articles。
+        keep_min_articles=0 表示不保留下限，只看时间条件。
+        """
+        cutoff = self._retention_cutoff(retention_days).isoformat()
+        keep = max(0, int(keep_min_articles or 0))
+        async with self._acquire() as conn:
+            await conn.execute("DROP TABLE IF EXISTS temp._airss_cleanup_ids")
+            await conn.execute(
+                "CREATE TEMP TABLE _airss_cleanup_ids (id INTEGER PRIMARY KEY)"
+            )
+            # 每个订阅源按抓取时间倒序编号；超过保留下限且超过时间窗的才进入候选。
+            await conn.execute(
+                """
+                INSERT INTO _airss_cleanup_ids (id)
+                SELECT id FROM (
+                    SELECT id,
+                           COALESCE(fetched_at, published_at) AS ts,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY subscription_id
+                               ORDER BY COALESCE(fetched_at, published_at) DESC, id DESC
+                           ) AS rn
+                    FROM articles
+                )
+                WHERE ts IS NOT NULL AND ts < ?
+                  AND (? <= 0 OR rn > ?)
+                """,
+                (cutoff, keep, keep),
+            )
+            # 连带清理面板/推送的附属行，避免孤儿记录。
+            # 老库或独立测试库里某些面板表可能还没建，按实际存在的表处理。
+            cursor = await conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+            existing = {str(r[0]) for r in await cursor.fetchall()}
+            for table, column in (
+                ("article_sent", "article_id"),
+                ("article_notes", "article_id"),
+                ("article_translations", "article_id"),
+                ("article_covers", "article_id"),
+                ("board_state", "article_id"),
+            ):
+                if table not in existing:
+                    continue
+                await conn.execute(
+                    f"DELETE FROM {table} "
+                    f"WHERE {column} IN (SELECT id FROM _airss_cleanup_ids)"
+                )
+            cursor = await conn.execute(
+                "DELETE FROM articles WHERE id IN (SELECT id FROM _airss_cleanup_ids)"
+            )
+            deleted = cursor.rowcount or 0
+            await conn.execute("DROP TABLE IF EXISTS temp._airss_cleanup_ids")
+            await conn.commit()
+            return deleted

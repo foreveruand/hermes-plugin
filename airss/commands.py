@@ -119,9 +119,8 @@ class RSSCommandHandlers:
             for g in groups:
                 sched = ", ".join(g.schedules) if g.schedules else "无推送时间"
                 prompt_info = " [自定义Prompt]" if g.persona_prompt else ""
-                model_info = f" [模型: {g.summary_model}]" if g.summary_model else ""
                 lines.append(
-                    f"• `[ID {g.id}]` **{g.name}** ({sched}){prompt_info}{model_info}"
+                    f"• `[ID {g.id}]` **{g.name}** ({sched}){prompt_info}"
                 )
             return "\n".join(lines)
 
@@ -154,26 +153,10 @@ class RSSCommandHandlers:
             return f"✏️ 已将分组 `[ID {gid}]` **{old_name}** 重命名为 **{name}**"
 
         if action == "model":
-            # 分组总结模型覆盖：只换模型名，provider / baseurl / apikey 沿用全局配置。
-            if len(parts) < 2 or not parts[1].isdigit():
-                return (
-                    "❌ 用法: `/rssgroup model <分组ID> <模型名|default>`\n"
-                    "例如: `/rssgroup model 2 gpt-4.1-mini`；用 `default` 清除覆盖"
-                )
-            gid = int(parts[1])
-            model = parts[2].strip() if len(parts) > 2 else ""
-            if model.lower() in ("default", "global", "-"):
-                model = ""
-            if len(model) > 200:
-                return "❌ 模型名过长（最多 200 个字符）"
-            group = await self.db.get_group(gid)
-            if not group:
-                return f"⚠️ 未找到 ID 为 {gid} 的分组"
-            group.summary_model = model or None
-            await self.db.update_group(group)
-            if not model:
-                return f"✅ 已清除分组 `[ID {gid}]` **{group.name}** 的模型覆盖，回到全局配置"
-            return f"✅ 分组 `[ID {gid}]` **{group.name}** 的总结模型已设为 **{model}**"
+            return (
+                "ℹ️ `/rssgroup model` 已弃用：总结模型统一由 Hermes 的辅助模型设置决定。\n"
+                "请在 Hermes「设置 → 辅助模型」里配置 `airss_summary`（含 provider / model / 思考等级）。"
+            )
 
         if action == "del":
             if len(parts) < 2 or not parts[1].isdigit():

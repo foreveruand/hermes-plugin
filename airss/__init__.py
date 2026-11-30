@@ -12,6 +12,7 @@ from .commands import register_all_commands
 from .config import AIRSSConfig
 from .database import Database
 from .delivery import MessageDelivery
+from .digest import DigestService
 from .fetcher import RSSFetcher
 from .filter import AIFilterService
 from .scheduler import RSSScheduler
@@ -55,6 +56,43 @@ def _is_gateway_process(profile_dir: Path) -> bool:
     return pid == os.getpid() or pid == os.getppid()
 
 
+def _register_aux_tasks(ctx) -> dict:
+    """Register Hermes auxiliary slots so reasoning_effort/timeout live in Hermes config.
+
+    Returns {"summary": key, "filter": key}; empty when the host predates
+    register_auxiliary_task, in which case callers keep the old direct path.
+    """
+    if not hasattr(ctx, "register_auxiliary_task"):
+        return {}
+    try:
+        ctx.register_auxiliary_task(
+            "airss_summary",
+            display_name="AIRSS 日报总结",
+            description="AIRSS 分组日报的 AI 总结。",
+            defaults={
+                "provider": "auto",
+                "model": "",
+                "timeout": 240,
+                "reasoning_effort": "medium",
+            },
+        )
+        ctx.register_auxiliary_task(
+            "airss_filter",
+            display_name="AIRSS 主题过滤",
+            description="AIRSS 文章主题去重过滤。",
+            defaults={
+                "provider": "auto",
+                "model": "",
+                "timeout": 120,
+                "reasoning_effort": "low",
+            },
+        )
+        return {"summary": "airss_summary", "filter": "airss_filter"}
+    except Exception as exc:
+        logger.warning("AIRSS auxiliary task registration failed: %s", exc)
+        return {}
+
+
 def register(ctx) -> None:
     """Plugin registration hook invoked by Hermes plugin manager."""
     cfg_data = {}
@@ -88,7 +126,23 @@ def register(ctx) -> None:
         default_webhook=config.delivery_config.get("default_webhook", ""),
         telegram_bot_token=config.delivery_config.get("telegram_bot_token", ""),
     )
-    filter_service = AIFilterService(db, config)
+    # Hermes 辅助任务槽：思考等级（reasoning_effort）、超时与可选模型覆盖由
+    # auxiliary.<task> 统一管理，插件不自行实现推理参数。
+    aux_tasks = _register_aux_tasks(ctx)
+
+    filter_service = AIFilterService(
+        db,
+        config,
+        llm_facade=getattr(ctx, "llm", None),
+        profile_dir=_profile_dir(),
+        aux_task=aux_tasks.get("filter"),
+    )
+    digest_service = DigestService(
+        db,
+        config,
+        llm_facade=getattr(ctx, "llm", None),
+        aux_task=aux_tasks.get("summary"),
+    )
     scheduler = RSSScheduler(
         ctx=ctx,
         db=db,
@@ -96,6 +150,7 @@ def register(ctx) -> None:
         config=config,
         delivery=delivery,
         filter_service=filter_service,
+        digest_service=digest_service,
     )
 
     # Register Agent tools
