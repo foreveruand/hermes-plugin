@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -331,6 +332,26 @@ def resolve_target(name: str, doc: dict[str, Any]) -> dict[str, Any]:
         return hits[0]
     if len(hits) > 1:
         names = "、".join(e["name"] for e in hits[:8])
+        raise KeyError(f"角色名 {name!r} 不唯一: {names}")
+    # GameKee and the one-image guide disagree on colon width and decorators
+    # (``迪塞尔：冬日甜心`` vs ``迪塞尔:冬日甜心``); fall back to a loose match.
+    def loose(value: Any) -> str:
+        return re.sub(r"[\s:：·・\-_（）()\[\]【】/]+", "", str(value or "").lower())
+
+    wanted = loose(name)
+    loose_hits = [
+        entry
+        for entry in doc["characters"]
+        if wanted
+        and (
+            loose(entry["name"]) == wanted
+            or wanted in [loose(alias) for alias in (entry.get("aliases") or [])]
+        )
+    ]
+    if len(loose_hits) == 1:
+        return loose_hits[0]
+    if len(loose_hits) > 1:
+        names = "、".join(e["name"] for e in loose_hits[:8])
         raise KeyError(f"角色名 {name!r} 不唯一: {names}")
     raise KeyError(f"目标库中没有角色 {name!r}")
 

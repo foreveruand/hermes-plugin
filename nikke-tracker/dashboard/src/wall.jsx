@@ -11,6 +11,8 @@ import {
   scoreColor,
   sortCharacters,
   cleanAdvice,
+  tierClass,
+  TIER_OPTIONS,
 } from "./util.js";
 
 function Ring({ score, grade, size = 48, stroke = 4 }) {
@@ -47,11 +49,16 @@ function Ring({ score, grade, size = 48, stroke = 4 }) {
   );
 }
 
-function TierBadge({ tier }) {
+function TierBadge({ tier, trend }) {
   if (!tier) return null;
+  const arrow = trend === 1 ? "↑" : trend === -1 ? "↓" : "";
   return (
-    <span className={"nt-tier nt-tier-" + tier} title={"梯度 " + tier}>
+    <span
+      className={"nt-tier nt-tier-" + tierClass(tier)}
+      title={"梯度 " + tier + (trend === 1 ? " · 本期上升" : trend === -1 ? " · 本期下降" : "")}
+    >
       {tier}
+      {arrow ? <em className="nt-tier-trend">{arrow}</em> : null}
     </span>
   );
 }
@@ -83,7 +90,7 @@ const CharacterCard = React.memo(function CharacterCardImpl({ character, onOpen,
           className="nt-card-portrait"
         />
         <div className="nt-card-shade" />
-        <TierBadge tier={c.tier} />
+        <TierBadge tier={c.tier} trend={c.ratings && c.ratings.trend} />
         {c.owned ? (
           <button
             type="button"
@@ -154,7 +161,7 @@ function Queue({ characters, onOpen }) {
             onClick={() => onOpen(c.name)}
           >
             <span className="nt-queue-rank">{index + 1}</span>
-            <span className={"nt-tier nt-tier-" + c.tier}>{c.tier}</span>
+            <span className={"nt-tier nt-tier-" + tierClass(c.tier)}>{c.tier}</span>
             <span className="nt-queue-name">{c.name}</span>
             <span className="nt-queue-score">{percent(c.score)}%</span>
             <span className="nt-queue-arrow">›</span>
@@ -187,7 +194,8 @@ export function Wall({ data, loading, error, onRetry, onOpen, openingName, onTog
 
   const characters = (data && data.characters) || [];
   const counts = useMemo(() => {
-    const result = { all: characters.length, T0: 0, T1: 0, T2: 0 };
+    const result = { all: characters.length };
+    TIER_OPTIONS.forEach((tier) => { result[tier] = 0; });
     characters.forEach((c) => {
       if (result[c.tier] !== undefined) result[c.tier] += 1;
     });
@@ -296,10 +304,10 @@ export function Wall({ data, loading, error, onRetry, onOpen, openingName, onTog
         <div className="nt-chips" role="group" aria-label="梯度筛选">
           {[
             ["all", "全部", counts.all],
-            ["T0", "T0", counts.T0],
-            ["T1", "T1", counts.T1],
-            ["T2", "T2", counts.T2],
-          ].map(([value, label, count]) => (
+            ...TIER_OPTIONS.map((value) => [value, value, counts[value] || 0]),
+          ]
+            .filter(([value, , count]) => value === "all" || count > 0)
+            .map(([value, label, count]) => (
             <button
               key={value}
               type="button"

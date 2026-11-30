@@ -1,4 +1,22 @@
-export const TIER_ORDER = { T0: 0, T1: 1, T2: 2 };
+export const TIER_ORDER = {
+  T0: 0,
+  "T0.5": 1,
+  T1: 2,
+  "T1.5": 3,
+  T2: 4,
+  T3: 5,
+  T4: 6,
+  "仓管": 7,
+};
+
+export const TIER_OPTIONS = ["T0", "T0.5", "T1", "T1.5", "T2", "T3", "T4", "仓管"];
+
+export function tierClass(tier) {
+  const text = String(tier || "");
+  if (!text) return "";
+  if (text === "仓管") return "bench";
+  return text.replace(/\./g, "-").replace(/[^0-9A-Za-z-]/g, "");
+}
 
 export const ELEMENT_COLORS = {
   火: "#ff6b4a",

@@ -46,6 +46,11 @@
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body)
   });
+  var refreshEvaluation = (body) => call("/evaluation/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
   var uploadPortrait = (name, dataUrl) => call("/portrait/upload", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -78,7 +83,23 @@
   }
 
   // dashboard/src/util.js
-  var TIER_ORDER = { T0: 0, T1: 1, T2: 2 };
+  var TIER_ORDER = {
+    T0: 0,
+    "T0.5": 1,
+    T1: 2,
+    "T1.5": 3,
+    T2: 4,
+    T3: 5,
+    T4: 6,
+    "\u4ED3\u7BA1": 7
+  };
+  var TIER_OPTIONS = ["T0", "T0.5", "T1", "T1.5", "T2", "T3", "T4", "\u4ED3\u7BA1"];
+  function tierClass(tier) {
+    const text = String(tier || "");
+    if (!text) return "";
+    if (text === "\u4ED3\u7BA1") return "bench";
+    return text.replace(/\./g, "-").replace(/[^0-9A-Za-z-]/g, "");
+  }
   var ELEMENT_COLORS = {
     \u706B: "#ff6b4a",
     \u6C34: "#4aa8ff",
@@ -265,9 +286,18 @@
       }
     )), /* @__PURE__ */ React.createElement("span", { className: "nt-ring-text" }, pct, "%"));
   }
-  function TierBadge({ tier }) {
+  function TierBadge({ tier, trend }) {
     if (!tier) return null;
-    return /* @__PURE__ */ React.createElement("span", { className: "nt-tier nt-tier-" + tier, title: "\u68AF\u5EA6 " + tier }, tier);
+    const arrow = trend === 1 ? "\u2191" : trend === -1 ? "\u2193" : "";
+    return /* @__PURE__ */ React.createElement(
+      "span",
+      {
+        className: "nt-tier nt-tier-" + tierClass(tier),
+        title: "\u68AF\u5EA6 " + tier + (trend === 1 ? " \xB7 \u672C\u671F\u4E0A\u5347" : trend === -1 ? " \xB7 \u672C\u671F\u4E0B\u964D" : "")
+      },
+      tier,
+      arrow ? /* @__PURE__ */ React.createElement("em", { className: "nt-tier-trend" }, arrow) : null
+    );
   }
   var CharacterCard = React.memo(function CharacterCardImpl({ character, onOpen, onToggleFavorite, opening }) {
     const c = character;
@@ -297,7 +327,7 @@
           portrait: c.portrait,
           className: "nt-card-portrait"
         }
-      ), /* @__PURE__ */ React.createElement("div", { className: "nt-card-shade" }), /* @__PURE__ */ React.createElement(TierBadge, { tier: c.tier }), c.owned ? /* @__PURE__ */ React.createElement(
+      ), /* @__PURE__ */ React.createElement("div", { className: "nt-card-shade" }), /* @__PURE__ */ React.createElement(TierBadge, { tier: c.tier, trend: c.ratings && c.ratings.trend }), c.owned ? /* @__PURE__ */ React.createElement(
         "button",
         {
           type: "button",
@@ -328,7 +358,7 @@
         onClick: () => onOpen(c.name)
       },
       /* @__PURE__ */ React.createElement("span", { className: "nt-queue-rank" }, index + 1),
-      /* @__PURE__ */ React.createElement("span", { className: "nt-tier nt-tier-" + c.tier }, c.tier),
+      /* @__PURE__ */ React.createElement("span", { className: "nt-tier nt-tier-" + tierClass(c.tier) }, c.tier),
       /* @__PURE__ */ React.createElement("span", { className: "nt-queue-name" }, c.name),
       /* @__PURE__ */ React.createElement("span", { className: "nt-queue-score" }, percent(c.score), "%"),
       /* @__PURE__ */ React.createElement("span", { className: "nt-queue-arrow" }, "\u203A")
@@ -348,7 +378,10 @@
     const [sort, setSort] = useState("tier");
     const characters = data && data.characters || [];
     const counts = useMemo(() => {
-      const result = { all: characters.length, T0: 0, T1: 0, T2: 0 };
+      const result = { all: characters.length };
+      TIER_OPTIONS.forEach((tier2) => {
+        result[tier2] = 0;
+      });
       characters.forEach((c) => {
         if (result[c.tier] !== void 0) result[c.tier] += 1;
       });
@@ -400,10 +433,8 @@
       }
     )), /* @__PURE__ */ React.createElement("div", { className: "nt-chips", role: "group", "aria-label": "\u68AF\u5EA6\u7B5B\u9009" }, [
       ["all", "\u5168\u90E8", counts.all],
-      ["T0", "T0", counts.T0],
-      ["T1", "T1", counts.T1],
-      ["T2", "T2", counts.T2]
-    ].map(([value, label, count]) => /* @__PURE__ */ React.createElement(
+      ...TIER_OPTIONS.map((value) => [value, value, counts[value] || 0])
+    ].filter(([value, , count]) => value === "all" || count > 0).map(([value, label, count]) => /* @__PURE__ */ React.createElement(
       "button",
       {
         key: value,
@@ -715,9 +746,10 @@
       }
     )), /* @__PURE__ */ React.createElement("div", { className: "nt-big-ring-text" }, /* @__PURE__ */ React.createElement("strong", null, pct, "%"), /* @__PURE__ */ React.createElement("span", null, grade || "\u2014")));
   }
-  function TierBadge2({ tier }) {
+  function TierBadge2({ tier, trend }) {
     if (!tier) return null;
-    return /* @__PURE__ */ React.createElement("span", { className: "nt-tier nt-tier-" + tier }, tier);
+    const arrow = trend === 1 ? "\u2191" : trend === -1 ? "\u2193" : "";
+    return /* @__PURE__ */ React.createElement("span", { className: "nt-tier nt-tier-" + tierClass(tier), title: "\u68AF\u5EA6 " + tier }, tier, arrow ? /* @__PURE__ */ React.createElement("em", { className: "nt-tier-trend" }, arrow) : null);
   }
   function pieceScore(piece) {
     return Math.round((piece && piece.score ? piece.score : 0) * 100);
@@ -776,7 +808,7 @@
     const total = (diag.pieces || []).reduce((sum, piece) => sum + (piece.remaining_cost || 0), 0);
     return /* @__PURE__ */ React.createElement("section", { className: "nt-panel nt-advice" }, /* @__PURE__ */ React.createElement("div", { className: "nt-panel-head" }, /* @__PURE__ */ React.createElement("h3", null, "\u4E0B\u4E00\u6B65\u5EFA\u8BAE"), /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "\u9884\u8BA1\u5408\u8BA1 ", total.toFixed(1), " \u77F3\u5934\uFF08\u6309\u6BCF\u4EF6\u72EC\u7ACB\u4F30\u7B97\uFF09")), /* @__PURE__ */ React.createElement("div", { className: "nt-actions-list" }, (diag.actions || []).map((action, index) => /* @__PURE__ */ React.createElement("div", { className: "nt-action", key: index }, /* @__PURE__ */ React.createElement("span", { className: "nt-action-index" }, index + 1), /* @__PURE__ */ React.createElement("span", null, cleanAdvice(action))))), /* @__PURE__ */ React.createElement("div", { className: "nt-piece-advice" }, (diag.pieces || []).map((piece) => /* @__PURE__ */ React.createElement("details", { className: "nt-advice-piece", key: piece.slot }, /* @__PURE__ */ React.createElement("summary", null, /* @__PURE__ */ React.createElement("span", null, piece.label), /* @__PURE__ */ React.createElement("span", { className: "nt-advice-score" }, pieceScore(piece), "%"), piece.bad && piece.bad.length ? /* @__PURE__ */ React.createElement("span", { className: "nt-advice-gap" }, "\u7F3A\u53E3 ", piece.bad.length) : null, piece.remaining_cost ? /* @__PURE__ */ React.createElement("span", { className: "nt-advice-cost" }, piece.remaining_cost, " \u77F3\u5934") : null), (piece.issues || []).map((issue, index) => /* @__PURE__ */ React.createElement("div", { key: "i" + index, className: "nt-issue nt-issue-" + issue.severity }, issue.text)), (piece.steps || []).map((step, index) => /* @__PURE__ */ React.createElement("div", { key: "s" + index, className: "nt-step" }, "\xB7 ", step)), !(piece.issues || []).length && !(piece.steps || []).length ? /* @__PURE__ */ React.createElement("div", { className: "nt-muted" }, "\u6682\u65E0\u95EE\u9898") : null))));
   }
-  function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
+  function TargetEditor({ target, affixOptions, onSave, onCancel, saving, onRefresh, refreshing }) {
     const requirement = target.requirement || {};
     const [tier, setTier] = useState(target.tier || "T2");
     const [skills, setSkills] = useState((target.skills || [10, 10, 10]).slice(0, 3));
@@ -785,6 +817,17 @@
     const [affixNote, setAffixNote] = useState(requirement.text || "");
     const [note, setNote] = useState(target.note || "");
     const [portraitName, setPortraitName] = useState(target.portrait_name || "");
+    const [gamekeeName, setGamekeeName] = useState(target.gamekee_name || "");
+    useEffect(() => {
+      const nextRequirement = target.requirement || {};
+      setTier(target.tier || "T2");
+      setSkills((target.skills || [10, 10, 10]).slice(0, 3));
+      setMain((nextRequirement.affixes || []).map((item) => item.affix));
+      setSub((nextRequirement.sub_affixes || []).map((item) => item.affix));
+      setAffixNote(nextRequirement.text || "");
+      setNote(target.note || "");
+      setGamekeeName(target.gamekee_name || "");
+    }, [target.guide_updated, target.advice_status]);
     const setSkill = (index, value) => {
       const next = [...skills];
       next[index] = Math.max(1, Math.min(10, Number(value || 1)));
@@ -802,7 +845,19 @@
         (previous) => previous.includes(affix) ? previous.filter((item) => item !== affix) : [...previous, affix]
       );
     };
-    return /* @__PURE__ */ React.createElement("section", { className: "nt-panel nt-target-editor" }, /* @__PURE__ */ React.createElement("div", { className: "nt-panel-head" }, /* @__PURE__ */ React.createElement("h3", null, "\u6821\u6838\u63A8\u8350\u517B\u6210"), /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "\u4FDD\u5B58\u540E\u5361\u7247\u6210\u578B\u5EA6\u4F1A\u6309\u65B0\u76EE\u6807\u91CD\u7B97")), /* @__PURE__ */ React.createElement("div", { className: "nt-edit-grid" }, /* @__PURE__ */ React.createElement("label", { className: "nt-field" }, /* @__PURE__ */ React.createElement("span", null, "\u68AF\u5EA6"), /* @__PURE__ */ React.createElement("select", { className: "nt-input", value: tier, onChange: (event) => setTier(event.target.value) }, ["T0", "T1", "T2"].map((value) => /* @__PURE__ */ React.createElement("option", { key: value, value }, value)))), ["\u6280\u80FD1", "\u6280\u80FD2", "\u7206\u88C2"].map((label, index) => /* @__PURE__ */ React.createElement("label", { className: "nt-field", key: label }, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement(
+    const requirementText = target.requirement || {};
+    const guideSource = target.guide_source === "gamekee" ? "GameKee \u8BC4\u6D4B" : target.guide_source === "gamekee_ratings" ? "GameKee \u8BC4\u5206\uFF08\u5EFA\u8BAE\u5F85\u6293\uFF09" : "\u4E00\u56FE\u6D41";
+    return /* @__PURE__ */ React.createElement("section", { className: "nt-panel nt-target-editor" }, /* @__PURE__ */ React.createElement("div", { className: "nt-panel-head" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h3", null, "\u6821\u6838\u63A8\u8350\u517B\u6210"), /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, guideSource, target.guide_updated ? ` \xB7 ${target.guide_updated}` : "", target.rating_updated ? ` \xB7 \u8BC4\u5206 ${target.rating_updated}` : "")), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        className: "nt-btn nt-btn-ghost",
+        onClick: onRefresh,
+        disabled: refreshing || saving,
+        title: "\u4ECE GameKee \u89D2\u8272\u8BC4\u6D4B\u9875\u6293\u53D6\u6280\u80FD\u3001\u9B54\u65B9\u3001\u6536\u85CF\u54C1\u4E0E\u8BCD\u6761\u5EFA\u8BAE"
+      },
+      refreshing ? "\u6293\u53D6\u4E2D\u2026" : "GameKee \u66F4\u65B0\u517B\u6210\u5EFA\u8BAE"
+    )), /* @__PURE__ */ React.createElement("div", { className: "nt-edit-grid" }, /* @__PURE__ */ React.createElement("label", { className: "nt-field" }, /* @__PURE__ */ React.createElement("span", null, "\u68AF\u5EA6"), /* @__PURE__ */ React.createElement("select", { className: "nt-input", value: tier, onChange: (event) => setTier(event.target.value) }, TIER_OPTIONS.map((value) => /* @__PURE__ */ React.createElement("option", { key: value, value }, value)))), ["\u6280\u80FD1", "\u6280\u80FD2", "\u7206\u88C2"].map((label, index) => /* @__PURE__ */ React.createElement("label", { className: "nt-field", key: label }, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement(
       "input",
       {
         className: "nt-input",
@@ -847,6 +902,14 @@
         onChange: (event) => setPortraitName(event.target.value),
         placeholder: "\u7559\u7A7A\u81EA\u52A8\u5339\u914D\uFF1B\u6293\u4E0D\u5230\u65F6\u586B GameKee \u4E2D\u6587\u540D\u6216 Prydwen \u82F1\u6587\u540D\uFF0C\u5982\u300C\u6E21\u9E26\u300D"
       }
+    )), /* @__PURE__ */ React.createElement("label", { className: "nt-field nt-field-wide" }, /* @__PURE__ */ React.createElement("span", null, "GameKee \u540D\u79F0\uFF08\u8BC4\u6D4B\u5339\u914D\u7528\uFF09"), /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "nt-input",
+        value: gamekeeName,
+        onChange: (event) => setGamekeeName(event.target.value),
+        placeholder: "\u7559\u7A7A\u81EA\u52A8\u5339\u914D\uFF1B\u6293\u4E0D\u5230\u65F6\u586B GameKee \u89D2\u8272\u540D\uFF0C\u5982\u300C\u8FEA\u585E\u5C14\uFF1A\u51AC\u65E5\u751C\u5FC3\u300D"
+      }
     )), /* @__PURE__ */ React.createElement("label", { className: "nt-field nt-field-wide" }, /* @__PURE__ */ React.createElement("span", null, "\u6765\u6E90 / \u5907\u6CE8"), /* @__PURE__ */ React.createElement(
       "textarea",
       {
@@ -868,11 +931,22 @@
           affix_sub: sub,
           affix_note: affixNote,
           note,
-          portrait_name: portraitName
+          portrait_name: portraitName,
+          gamekee_name: gamekeeName
         })
       },
       saving ? "\u4FDD\u5B58\u4E2D\u2026" : "\u4FDD\u5B58\u6821\u6838"
     )));
+  }
+  function RatingsRow({ ratings }) {
+    if (!ratings || !ratings.overall) return null;
+    const fields = [
+      ["overall", "\u7EFC\u5408"],
+      ["push", "\u63A8\u56FE"],
+      ["boss", "Boss"],
+      ["pvp", "PVP"]
+    ];
+    return /* @__PURE__ */ React.createElement("div", { className: "nt-ratings", "aria-label": "GameKee \u89D2\u8272\u8BC4\u5206" }, fields.map(([key, label]) => /* @__PURE__ */ React.createElement("span", { key, className: "nt-rating" + (key === "overall" ? " is-overall" : "") }, /* @__PURE__ */ React.createElement("em", null, label), /* @__PURE__ */ React.createElement("strong", null, ratings[key] || "\u2014"))), ratings.trend === 1 ? /* @__PURE__ */ React.createElement("span", { className: "nt-rating-trend is-up" }, "\u2191") : null, ratings.trend === -1 ? /* @__PURE__ */ React.createElement("span", { className: "nt-rating-trend is-down" }, "\u2193") : null);
   }
   function TargetSummary({ target, onEdit, inline }) {
     const requirement = target && target.requirement || {};
@@ -880,7 +954,7 @@
     const sub = requirement.sub_affixes || [];
     const mainText = requirement.no_requirement ? "\u65E0\u7279\u6B8A\u8981\u6C42" : main.length ? main.map((item) => item.text || item.affix).join(" / ") : requirement.known ? "\u2014" : "\u672A\u6821\u6838";
     const subText = sub.length ? sub.map((item) => item.text || item.affix).join(" / ") : "\u2014";
-    return /* @__PURE__ */ React.createElement("div", { className: "nt-target-box" + (inline ? " is-inline" : "") }, /* @__PURE__ */ React.createElement("div", { className: "nt-target-head" }, /* @__PURE__ */ React.createElement("span", { className: "nt-target-title" }, "\u76EE\u6807\u57FA\u51C6"), target && target.guide_date ? /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "\u4E00\u56FE\u6D41 ", target.guide_date) : null, /* @__PURE__ */ React.createElement("button", { type: "button", className: "nt-btn nt-btn-ghost", onClick: onEdit }, "\u6821\u6838")), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u6838\u5FC3\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", { className: requirement.no_requirement ? "nt-req-none" : "" }, mainText)), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u526F\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", null, subText)), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u9B54\u65B9 / \u6536\u85CF\u54C1"), /* @__PURE__ */ React.createElement("strong", null, target && target.cube || "\u2014", " / ", target && target.collectible || "\u2014")), target && target.affix_note ? /* @__PURE__ */ React.createElement("div", { className: "nt-target-note", title: target.affix_note }, target.affix_note) : null);
+    return /* @__PURE__ */ React.createElement("div", { className: "nt-target-box" + (inline ? " is-inline" : "") }, /* @__PURE__ */ React.createElement("div", { className: "nt-target-head" }, /* @__PURE__ */ React.createElement("span", { className: "nt-target-title" }, "\u76EE\u6807\u57FA\u51C6"), target && target.guide_source === "gamekee" ? /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "GameKee \u8BC4\u6D4B", target.guide_updated ? " " + target.guide_updated : "") : target && target.guide_source === "gamekee_ratings" ? /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "GameKee \u8BC4\u5206", target.rating_updated ? " " + target.rating_updated : "") : target && target.guide_date ? /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "\u4E00\u56FE\u6D41 ", target.guide_date) : null, target && target.gamekee_url ? /* @__PURE__ */ React.createElement("a", { className: "nt-src-link", href: target.gamekee_url, target: "_blank", rel: "noreferrer" }, "\u8BC4\u6D4B\u9875") : null, /* @__PURE__ */ React.createElement("button", { type: "button", className: "nt-btn nt-btn-ghost", onClick: onEdit }, "\u6821\u6838")), /* @__PURE__ */ React.createElement(RatingsRow, { ratings: target && target.ratings }), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u6838\u5FC3\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", { className: requirement.no_requirement ? "nt-req-none" : "" }, mainText)), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u526F\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", null, subText)), /* @__PURE__ */ React.createElement("div", { className: "nt-target-row" }, /* @__PURE__ */ React.createElement("span", null, "\u9B54\u65B9 / \u6536\u85CF\u54C1"), /* @__PURE__ */ React.createElement("strong", null, target && target.cube || "\u2014", " / ", target && target.collectible || "\u2014")), target && target.affix_note ? /* @__PURE__ */ React.createElement("div", { className: "nt-target-note", title: target.affix_note }, target.affix_note) : null);
   }
   function DetailModal({ title, onClose, actions, children }) {
     useEffect(() => {
@@ -917,6 +991,7 @@
     const [fetchingPortrait, setFetchingPortrait] = useState(false);
     const [editingTarget, setEditingTarget] = useState(false);
     const [savingTarget, setSavingTarget] = useState(false);
+    const [refreshingAdvice, setRefreshingAdvice] = useState(false);
     const [uploadingPortrait, setUploadingPortrait] = useState(false);
     const fileInputRef = useRef(null);
     const load = () => {
@@ -1091,6 +1166,41 @@
         setSavingTarget(false);
       }
     };
+    const handleRefreshAdvice = async () => {
+      if (!window.confirm("\u4ECE GameKee \u91CD\u65B0\u6293\u53D6\u4F1A\u8986\u76D6\u8BE5\u89D2\u8272\u5F53\u524D\u7684\u517B\u6210\u5EFA\u8BAE\uFF0C\u7EE7\u7EED\uFF1F")) return;
+      setRefreshingAdvice(true);
+      try {
+        const payload = await refreshEvaluation({
+          name: character.name,
+          targets_rev: detail.targets_rev
+        });
+        setDetail((previous) => ({
+          ...previous,
+          rev: payload.rev,
+          targets_rev: payload.targets_rev,
+          character: payload.character,
+          target: payload.target,
+          diag: payload.diag,
+          owned: payload.owned,
+          favorite: payload.favorite
+        }));
+        if (onTargetSaved) onTargetSaved(payload);
+        const render = payload.render;
+        toast(
+          render && render.ok ? "\u5DF2\u66F4\u65B0 GameKee \u517B\u6210\u5EFA\u8BAE\u5E76\u540C\u6B65 nikke.md" : "\u5DF2\u66F4\u65B0\uFF0C\u4F46 Markdown \u6E32\u67D3\u5931\u8D25",
+          render && render.ok ? "ok" : "warn"
+        );
+      } catch (err) {
+        if (err.status === 409) {
+          setConflict(true);
+          toast("\u76EE\u6807\u5E93\u5DF2\u88AB\u5176\u4ED6\u9875\u9762\u66F4\u65B0\uFF0C\u8BF7\u5237\u65B0\u540E\u518D\u66F4\u65B0\u5EFA\u8BAE", "warn");
+        } else {
+          toast(err.message || "GameKee \u66F4\u65B0\u5931\u8D25", "error");
+        }
+      } finally {
+        setRefreshingAdvice(false);
+      }
+    };
     const handlePortraitFile = (event) => {
       const file = event.target.files && event.target.files[0];
       event.target.value = "";
@@ -1147,7 +1257,7 @@
           }
         ))
       },
-      /* @__PURE__ */ React.createElement("section", { className: "nt-hero" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-art" }, /* @__PURE__ */ React.createElement(Portrait, { name: character.name, element: character.element, portrait, className: "nt-hero-portrait" })), /* @__PURE__ */ React.createElement("div", { className: "nt-hero-info" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-title" }, /* @__PURE__ */ React.createElement(TierBadge2, { tier: character.tier }), /* @__PURE__ */ React.createElement("h2", null, character.name), /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, character.element, " / ", character.class, " \xB7 \u7206\u88C2 ", character.burst, " \xB7 ", character.weapon)), /* @__PURE__ */ React.createElement("div", { className: "nt-role" }, character.role || "\u2014"), owned ? /* @__PURE__ */ React.createElement("div", { className: "nt-hero-stats" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-score" }, /* @__PURE__ */ React.createElement(BigRing, { score: diag ? diag.score : 0, grade: diag ? diag.grade : "" })), /* @__PURE__ */ React.createElement("div", { className: "nt-hero-facts" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u6280\u80FD"), /* @__PURE__ */ React.createElement("strong", null, (character.skills || []).join("/")), /* @__PURE__ */ React.createElement("em", null, "\u76EE\u6807 ", (target.skills || []).join("/"))), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u6709\u6548\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", null, diag ? diag.effective : 0, " \u6761"), /* @__PURE__ */ React.createElement("em", null, "\u6309\u5F53\u524D\u88C5\u5907\u7EDF\u8BA1")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u9B54\u65B9"), /* @__PURE__ */ React.createElement("strong", null, target.cube || "\u2014"), /* @__PURE__ */ React.createElement("em", null, "\u6536\u85CF\u54C1 ", character.collectible || "\u2014")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u4E0B\u4E00\u52A8\u4F5C"), /* @__PURE__ */ React.createElement("strong", { className: "nt-priority" }, diag ? diag.priority : "\u2014")))) : /* @__PURE__ */ React.createElement("div", { className: "nt-add-box" }, /* @__PURE__ */ React.createElement("p", null, "\u8FD9\u4E2A\u89D2\u8272\u8FD8\u6CA1\u6709\u52A0\u5165\u770B\u677F\u3002\u70B9\u5361\u7247\u65F6\u4F1A\u81EA\u52A8\u52A0\u5165\uFF1B\u76F4\u63A5\u6253\u5F00\u8BE6\u60C5\u65F6\u4E5F\u53EF\u4EE5\u5728\u8FD9\u91CC\u52A0\u5165\u3002\u52A0\u5165\u540E\u4EE5\u6280\u80FD 1/1/1\u3001\u7A7A\u88C5\u5907\u5F00\u59CB\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u586B\u76EE\u6807\u7B49\u7EA7\u3002"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "nt-btn", onClick: handleAdd, disabled: adding }, adding ? "\u52A0\u5165\u4E2D\u2026" : "\u52A0\u5165\u770B\u677F")), /* @__PURE__ */ React.createElement(TargetSummary, { target, inline: true, onEdit: () => setEditingTarget(true) }))),
+      /* @__PURE__ */ React.createElement("section", { className: "nt-hero" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-art" }, /* @__PURE__ */ React.createElement(Portrait, { name: character.name, element: character.element, portrait, className: "nt-hero-portrait" })), /* @__PURE__ */ React.createElement("div", { className: "nt-hero-info" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-title" }, /* @__PURE__ */ React.createElement(TierBadge2, { tier: character.tier, trend: target.ratings && target.ratings.trend }), /* @__PURE__ */ React.createElement("h2", null, character.name), /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, character.element, " / ", character.class, " \xB7 \u7206\u88C2 ", character.burst, " \xB7 ", character.weapon)), /* @__PURE__ */ React.createElement(RatingsRow, { ratings: target.ratings }), /* @__PURE__ */ React.createElement("div", { className: "nt-role" }, character.role || "\u2014"), owned ? /* @__PURE__ */ React.createElement("div", { className: "nt-hero-stats" }, /* @__PURE__ */ React.createElement("div", { className: "nt-hero-score" }, /* @__PURE__ */ React.createElement(BigRing, { score: diag ? diag.score : 0, grade: diag ? diag.grade : "" })), /* @__PURE__ */ React.createElement("div", { className: "nt-hero-facts" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u6280\u80FD"), /* @__PURE__ */ React.createElement("strong", null, (character.skills || []).join("/")), /* @__PURE__ */ React.createElement("em", null, "\u76EE\u6807 ", (target.skills || []).join("/"))), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u6709\u6548\u8BCD\u6761"), /* @__PURE__ */ React.createElement("strong", null, diag ? diag.effective : 0, " \u6761"), /* @__PURE__ */ React.createElement("em", null, "\u6309\u5F53\u524D\u88C5\u5907\u7EDF\u8BA1")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u9B54\u65B9"), /* @__PURE__ */ React.createElement("strong", null, target.cube || "\u2014"), /* @__PURE__ */ React.createElement("em", null, "\u6536\u85CF\u54C1 ", character.collectible || "\u2014")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", null, "\u4E0B\u4E00\u52A8\u4F5C"), /* @__PURE__ */ React.createElement("strong", { className: "nt-priority" }, diag ? diag.priority : "\u2014")))) : /* @__PURE__ */ React.createElement("div", { className: "nt-add-box" }, /* @__PURE__ */ React.createElement("p", null, "\u8FD9\u4E2A\u89D2\u8272\u8FD8\u6CA1\u6709\u52A0\u5165\u770B\u677F\u3002\u70B9\u5361\u7247\u65F6\u4F1A\u81EA\u52A8\u52A0\u5165\uFF1B\u76F4\u63A5\u6253\u5F00\u8BE6\u60C5\u65F6\u4E5F\u53EF\u4EE5\u5728\u8FD9\u91CC\u52A0\u5165\u3002\u52A0\u5165\u540E\u4EE5\u6280\u80FD 1/1/1\u3001\u7A7A\u88C5\u5907\u5F00\u59CB\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u586B\u76EE\u6807\u7B49\u7EA7\u3002"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "nt-btn", onClick: handleAdd, disabled: adding }, adding ? "\u52A0\u5165\u4E2D\u2026" : "\u52A0\u5165\u770B\u677F")), /* @__PURE__ */ React.createElement(TargetSummary, { target, inline: true, onEdit: () => setEditingTarget(true) }), target.eval && (target.eval.summary || (target.eval.teams || []).length) ? /* @__PURE__ */ React.createElement("details", { className: "nt-eval-box" }, /* @__PURE__ */ React.createElement("summary", null, "GameKee \u8BC4\u6D4B\u6458\u8981", target.eval.tags && target.eval.tags.length ? /* @__PURE__ */ React.createElement("span", { className: "nt-eval-tags" }, target.eval.tags.map((tag) => /* @__PURE__ */ React.createElement("span", { key: tag, className: "nt-eval-tag" }, tag))) : null), target.eval.summary ? /* @__PURE__ */ React.createElement("p", null, target.eval.summary) : null, target.eval.skills && target.eval.skills.basic && target.eval.skills.basic.length ? /* @__PURE__ */ React.createElement("div", { className: "nt-eval-skills" }, "\u6280\u80FD\uFF1A", target.eval.skills.basic.join("/"), target.eval.skills.transition && target.eval.skills.transition.length ? " \u2192 " + target.eval.skills.transition.join("/") : "", target.eval.skills.final && target.eval.skills.final.length ? " \u2192 " + target.eval.skills.final.join("/") : "") : null, (target.eval.teams || []).length ? /* @__PURE__ */ React.createElement("div", { className: "nt-eval-teams" }, target.eval.teams.map((team, index) => /* @__PURE__ */ React.createElement("div", { key: index, className: "nt-eval-team" }, /* @__PURE__ */ React.createElement("strong", null, team.title || "\u63A8\u8350\u914D\u961F"), /* @__PURE__ */ React.createElement("span", null, (team.members || []).join(" / ")), team.note ? /* @__PURE__ */ React.createElement("em", null, team.note) : null))) : null) : null)),
       conflict ? /* @__PURE__ */ React.createElement("div", { className: "nt-conflict" }, /* @__PURE__ */ React.createElement("span", null, "\u6570\u636E\u5DF2\u88AB\u5176\u4ED6\u9875\u9762\u66F4\u65B0\u3002\u5237\u65B0\u4F1A\u653E\u5F03\u4F60\u5F53\u524D\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u3002"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "nt-btn nt-btn-ghost", onClick: load }, "\u5237\u65B0\u8BE6\u60C5")) : null,
       editingTarget ? /* @__PURE__ */ React.createElement("div", { id: "nt-target-editor" }, /* @__PURE__ */ React.createElement(
         TargetEditor,
@@ -1156,7 +1266,9 @@
           affixOptions: detail.affix_options || bootstrap && bootstrap.affix_options || [],
           onSave: handleSaveTarget,
           onCancel: () => setEditingTarget(false),
-          saving: savingTarget
+          saving: savingTarget,
+          onRefresh: handleRefreshAdvice,
+          refreshing: refreshingAdvice
         }
       )) : null,
       owned ? /* @__PURE__ */ React.createElement("div", { className: "nt-detail-grid" }, /* @__PURE__ */ React.createElement(

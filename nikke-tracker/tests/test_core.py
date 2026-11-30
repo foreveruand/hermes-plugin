@@ -283,7 +283,10 @@ def _piece(level, value=14.63):
 
 
 def test_bootstrap_payload_is_slim(env):
-    assert len(json.dumps(core.bootstrap(), ensure_ascii=False).encode()) < 60000
+    # The wall now mirrors the full GameKee tier board (~212 entries), so the
+    # summary is larger than the original 86-entry snapshot, but still carries
+    # no per-character gear detail.
+    assert len(json.dumps(core.bootstrap(), ensure_ascii=False).encode()) < 300000
     assert "guide_date" in core.bootstrap()
 
 

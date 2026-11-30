@@ -6,9 +6,9 @@ import {
   useState,
 } from "./sdk.js";
 import { Portrait } from "./portrait.jsx";
-import { percent, scoreColor, cleanAdvice } from "./util.js";
+import { percent, scoreColor, cleanAdvice, tierClass, TIER_OPTIONS } from "./util.js";
 import { GearBoard } from "./gear.jsx";
-import { getDetail, saveGearBatch, saveMeta, removeCharacter, saveTarget, uploadPortrait } from "./api.js";
+import { getDetail, saveGearBatch, saveMeta, removeCharacter, saveTarget, refreshEvaluation, uploadPortrait } from "./api.js";
 
 function BigRing({ score, grade }) {
   const pct = percent(score);
@@ -42,9 +42,15 @@ function BigRing({ score, grade }) {
   );
 }
 
-function TierBadge({ tier }) {
+function TierBadge({ tier, trend }) {
   if (!tier) return null;
-  return <span className={"nt-tier nt-tier-" + tier}>{tier}</span>;
+  const arrow = trend === 1 ? "↑" : trend === -1 ? "↓" : "";
+  return (
+    <span className={"nt-tier nt-tier-" + tierClass(tier)} title={"梯度 " + tier}>
+      {tier}
+      {arrow ? <em className="nt-tier-trend">{arrow}</em> : null}
+    </span>
+  );
 }
 
 function pieceScore(piece) {
@@ -194,7 +200,7 @@ function AdvicePanel({ diag }) {
   );
 }
 
-function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
+function TargetEditor({ target, affixOptions, onSave, onCancel, saving, onRefresh, refreshing }) {
   const requirement = target.requirement || {};
   const [tier, setTier] = useState(target.tier || "T2");
   const [skills, setSkills] = useState((target.skills || [10, 10, 10]).slice(0, 3));
@@ -203,6 +209,19 @@ function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
   const [affixNote, setAffixNote] = useState(requirement.text || "");
   const [note, setNote] = useState(target.note || "");
   const [portraitName, setPortraitName] = useState(target.portrait_name || "");
+  const [gamekeeName, setGamekeeName] = useState(target.gamekee_name || "");
+
+  useEffect(() => {
+    // A manual GameKee refresh replaces the fields underneath the open editor.
+    const nextRequirement = target.requirement || {};
+    setTier(target.tier || "T2");
+    setSkills((target.skills || [10, 10, 10]).slice(0, 3));
+    setMain((nextRequirement.affixes || []).map((item) => item.affix));
+    setSub((nextRequirement.sub_affixes || []).map((item) => item.affix));
+    setAffixNote(nextRequirement.text || "");
+    setNote(target.note || "");
+    setGamekeeName(target.gamekee_name || "");
+  }, [target.guide_updated, target.advice_status]);
 
   const setSkill = (index, value) => {
     const next = [...skills];
@@ -224,17 +243,38 @@ function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
     );
   };
 
+  const requirementText = target.requirement || {};
+  const guideSource = target.guide_source === "gamekee"
+    ? "GameKee 评测"
+    : target.guide_source === "gamekee_ratings"
+      ? "GameKee 评分（建议待抓）"
+      : "一图流";
   return (
     <section className="nt-panel nt-target-editor">
       <div className="nt-panel-head">
-        <h3>校核推荐养成</h3>
-        <span className="nt-muted">保存后卡片成型度会按新目标重算</span>
+        <div>
+          <h3>校核推荐养成</h3>
+          <span className="nt-muted">
+            {guideSource}
+            {target.guide_updated ? ` · ${target.guide_updated}` : ""}
+            {target.rating_updated ? ` · 评分 ${target.rating_updated}` : ""}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="nt-btn nt-btn-ghost"
+          onClick={onRefresh}
+          disabled={refreshing || saving}
+          title="从 GameKee 角色评测页抓取技能、魔方、收藏品与词条建议"
+        >
+          {refreshing ? "抓取中…" : "GameKee 更新养成建议"}
+        </button>
       </div>
       <div className="nt-edit-grid">
         <label className="nt-field">
           <span>梯度</span>
           <select className="nt-input" value={tier} onChange={(event) => setTier(event.target.value)}>
-            {["T0", "T1", "T2"].map((value) => <option key={value} value={value}>{value}</option>)}
+            {TIER_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
           </select>
         </label>
         {["技能1", "技能2", "爆裂"].map((label, index) => (
@@ -304,6 +344,15 @@ function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
         />
       </label>
       <label className="nt-field nt-field-wide">
+        <span>GameKee 名称（评测匹配用）</span>
+        <input
+          className="nt-input"
+          value={gamekeeName}
+          onChange={(event) => setGamekeeName(event.target.value)}
+          placeholder="留空自动匹配；抓不到时填 GameKee 角色名，如「迪塞尔：冬日甜心」"
+        />
+      </label>
+      <label className="nt-field nt-field-wide">
         <span>来源 / 备注</span>
         <textarea
           className="nt-input nt-textarea"
@@ -326,12 +375,35 @@ function TargetEditor({ target, affixOptions, onSave, onCancel, saving }) {
             affix_note: affixNote,
             note,
             portrait_name: portraitName,
+            gamekee_name: gamekeeName,
           })}
         >
           {saving ? "保存中…" : "保存校核"}
         </button>
       </div>
     </section>
+  );
+}
+
+function RatingsRow({ ratings }) {
+  if (!ratings || !ratings.overall) return null;
+  const fields = [
+    ["overall", "综合"],
+    ["push", "推图"],
+    ["boss", "Boss"],
+    ["pvp", "PVP"],
+  ];
+  return (
+    <div className="nt-ratings" aria-label="GameKee 角色评分">
+      {fields.map(([key, label]) => (
+        <span key={key} className={"nt-rating" + (key === "overall" ? " is-overall" : "")}>
+          <em>{label}</em>
+          <strong>{ratings[key] || "—"}</strong>
+        </span>
+      ))}
+      {ratings.trend === 1 ? <span className="nt-rating-trend is-up">↑</span> : null}
+      {ratings.trend === -1 ? <span className="nt-rating-trend is-down">↓</span> : null}
+    </div>
   );
 }
 
@@ -351,9 +423,19 @@ function TargetSummary({ target, onEdit, inline }) {
     <div className={"nt-target-box" + (inline ? " is-inline" : "")}>
       <div className="nt-target-head">
         <span className="nt-target-title">目标基准</span>
-        {target && target.guide_date ? <span className="nt-muted">一图流 {target.guide_date}</span> : null}
+        {target && target.guide_source === "gamekee" ? (
+          <span className="nt-muted">GameKee 评测{target.guide_updated ? " " + target.guide_updated : ""}</span>
+        ) : target && target.guide_source === "gamekee_ratings" ? (
+          <span className="nt-muted">GameKee 评分{target.rating_updated ? " " + target.rating_updated : ""}</span>
+        ) : target && target.guide_date ? (
+          <span className="nt-muted">一图流 {target.guide_date}</span>
+        ) : null}
+        {target && target.gamekee_url ? (
+          <a className="nt-src-link" href={target.gamekee_url} target="_blank" rel="noreferrer">评测页</a>
+        ) : null}
         <button type="button" className="nt-btn nt-btn-ghost" onClick={onEdit}>校核</button>
       </div>
+      <RatingsRow ratings={target && target.ratings} />
       <div className="nt-target-row">
         <span>核心词条</span>
         <strong className={requirement.no_requirement ? "nt-req-none" : ""}>{mainText}</strong>
@@ -419,6 +501,7 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
   const [fetchingPortrait, setFetchingPortrait] = useState(false);
   const [editingTarget, setEditingTarget] = useState(false);
   const [savingTarget, setSavingTarget] = useState(false);
+  const [refreshingAdvice, setRefreshingAdvice] = useState(false);
   const [uploadingPortrait, setUploadingPortrait] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -629,6 +712,42 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
     }
   };
 
+  const handleRefreshAdvice = async () => {
+    if (!window.confirm("从 GameKee 重新抓取会覆盖该角色当前的养成建议，继续？")) return;
+    setRefreshingAdvice(true);
+    try {
+      const payload = await refreshEvaluation({
+        name: character.name,
+        targets_rev: detail.targets_rev,
+      });
+      setDetail((previous) => ({
+        ...previous,
+        rev: payload.rev,
+        targets_rev: payload.targets_rev,
+        character: payload.character,
+        target: payload.target,
+        diag: payload.diag,
+        owned: payload.owned,
+        favorite: payload.favorite,
+      }));
+      if (onTargetSaved) onTargetSaved(payload);
+      const render = payload.render;
+      toast(
+        render && render.ok ? "已更新 GameKee 养成建议并同步 nikke.md" : "已更新，但 Markdown 渲染失败",
+        render && render.ok ? "ok" : "warn"
+      );
+    } catch (err) {
+      if (err.status === 409) {
+        setConflict(true);
+        toast("目标库已被其他页面更新，请刷新后再更新建议", "warn");
+      } else {
+        toast(err.message || "GameKee 更新失败", "error");
+      }
+    } finally {
+      setRefreshingAdvice(false);
+    }
+  };
+
   const handlePortraitFile = (event) => {
     const file = event.target.files && event.target.files[0];
     event.target.value = "";
@@ -700,10 +819,11 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
         </div>
         <div className="nt-hero-info">
           <div className="nt-hero-title">
-            <TierBadge tier={character.tier} />
+            <TierBadge tier={character.tier} trend={target.ratings && target.ratings.trend} />
             <h2>{character.name}</h2>
             <span className="nt-muted">{character.element} / {character.class} · 爆裂 {character.burst} · {character.weapon}</span>
           </div>
+          <RatingsRow ratings={target.ratings} />
           <div className="nt-role">{character.role || "—"}</div>
           {owned ? (
             <div className="nt-hero-stats">
@@ -730,6 +850,38 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
             </div>
           )}
           <TargetSummary target={target} inline onEdit={() => setEditingTarget(true)} />
+          {target.eval && (target.eval.summary || (target.eval.teams || []).length) ? (
+            <details className="nt-eval-box">
+              <summary>
+                GameKee 评测摘要
+                {target.eval.tags && target.eval.tags.length ? (
+                  <span className="nt-eval-tags">
+                    {target.eval.tags.map((tag) => <span key={tag} className="nt-eval-tag">{tag}</span>)}
+                  </span>
+                ) : null}
+              </summary>
+              {target.eval.summary ? <p>{target.eval.summary}</p> : null}
+              {target.eval.skills && target.eval.skills.basic && target.eval.skills.basic.length ? (
+                <div className="nt-eval-skills">
+                  技能：
+                  {target.eval.skills.basic.join("/")}
+                  {target.eval.skills.transition && target.eval.skills.transition.length ? " → " + target.eval.skills.transition.join("/") : ""}
+                  {target.eval.skills.final && target.eval.skills.final.length ? " → " + target.eval.skills.final.join("/") : ""}
+                </div>
+              ) : null}
+              {(target.eval.teams || []).length ? (
+                <div className="nt-eval-teams">
+                  {target.eval.teams.map((team, index) => (
+                    <div key={index} className="nt-eval-team">
+                      <strong>{team.title || "推荐配队"}</strong>
+                      <span>{(team.members || []).join(" / ")}</span>
+                      {team.note ? <em>{team.note}</em> : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </details>
+          ) : null}
         </div>
       </section>
 
@@ -748,6 +900,8 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
             onSave={handleSaveTarget}
             onCancel={() => setEditingTarget(false)}
             saving={savingTarget}
+            onRefresh={handleRefreshAdvice}
+            refreshing={refreshingAdvice}
           />
         </div>
       ) : null}

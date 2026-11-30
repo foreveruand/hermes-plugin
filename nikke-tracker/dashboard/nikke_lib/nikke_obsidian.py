@@ -73,7 +73,7 @@ def render_markdown(progress: dict[str, Any], targets_doc: dict[str, Any]) -> st
             continue
         diags.append(diagnose(entry, target, scale))
 
-    order = {"T0": 0, "T1": 1, "T2": 2}
+    order = {"T0": 0, "T0.5": 1, "T1": 2, "T1.5": 3, "T2": 4, "T3": 5, "T4": 6, "仓管": 7}
     diags.sort(key=lambda d: (-d["score"], order.get(d["target"].get("tier", "T2"), 9), d["name"]))
 
     raw_updated = str(progress.get("updated") or "").strip()

@@ -499,6 +499,165 @@
   color: #06131f;
 }
 
+.nt-tier-T0-5 {
+  background: #e7b95a;
+  color: #1a1206;
+}
+
+.nt-tier-T1-5 {
+  background: #9c7be0;
+  color: #12081f;
+}
+
+.nt-tier-T3 {
+  background: #6f8fa8;
+  color: #060f16;
+}
+
+.nt-tier-T4 {
+  background: #6b7378;
+  color: #f2f4f6;
+}
+
+.nt-tier-bench {
+  background: #4a5056;
+  color: #e8eaed;
+}
+
+.nt-tier-trend {
+  font-style: normal;
+  margin-left: 2px;
+  font-size: 9px;
+  opacity: 0.9;
+}
+
+.nt-ratings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 6px 0 2px;
+}
+
+.nt-rating {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 11px;
+}
+
+.nt-rating em {
+  font-style: normal;
+  color: var(--nt-muted);
+  font-size: 10px;
+}
+
+.nt-rating strong {
+  font-family: var(--nt-mono);
+  font-weight: 700;
+}
+
+.nt-rating.is-overall {
+  border-color: rgba(242, 193, 78, 0.35);
+  background: rgba(242, 193, 78, 0.09);
+}
+
+.nt-rating-trend.is-up {
+  color: #5fd08a;
+  font-weight: 700;
+}
+
+.nt-rating-trend.is-down {
+  color: #ff7a7a;
+  font-weight: 700;
+}
+
+.nt-src-link {
+  color: var(--nt-accent, #6fb6ff);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.nt-src-link:hover {
+  text-decoration: underline;
+}
+
+.nt-eval-box {
+  margin-top: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.nt-eval-box > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nt-fg);
+}
+
+.nt-eval-box p {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--nt-muted);
+  white-space: pre-wrap;
+}
+
+.nt-eval-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: 8px;
+}
+
+.nt-eval-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(111, 182, 255, 0.12);
+  color: #8fc6ff;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.nt-eval-skills {
+  font-size: 11px;
+  color: var(--nt-muted);
+  margin: 4px 0;
+}
+
+.nt-eval-teams {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.nt-eval-team {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 11px;
+}
+
+.nt-eval-team strong {
+  color: var(--nt-fg);
+}
+
+.nt-eval-team em {
+  font-style: normal;
+  color: var(--nt-muted);
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
 .nt-star {
   position: absolute;
   top: 6px;

@@ -1,7 +1,11 @@
 name: nikke-tracker
-version: "0.2.3"
-description: "Self-contained NIKKE progression wall: character posters, tier-based gear affix editor with batched save, reroll advice, and team references. Bundles its own targets/advisor/markdown renderer; UI/API live in dashboard/."
+version: "0.2.4"
+description: "Self-contained NIKKE progression wall: character posters, tier-based gear affix editor with batched save, reroll advice, team references, and GameKee rating/evaluation sync. Bundles its own targets/advisor/markdown renderer; UI/API live in dashboard/."
 author: "foreveruand"
 provides_tools: []
 provides_hooks: []
 provides_middleware: []
+config_schema:
+  gamekee_sync:
+    type: object
+    description: "GameKee 评测同步：enabled、interval_hours、min_request_seconds、min_eval_seconds、max_evals_per_run、eval_tier_max、daily_request_limit"

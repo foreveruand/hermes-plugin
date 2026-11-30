@@ -47,6 +47,15 @@ export const saveTarget = (body) =>
     body: JSON.stringify(body),
   });
 
+export const refreshEvaluation = (body) =>
+  call("/evaluation/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+export const getSyncStatus = () => call("/sync/status");
+
 export const uploadPortrait = (name, dataUrl) =>
   call("/portrait/upload", {
     method: "POST",

@@ -27,16 +27,37 @@ hermes plugins install foreveruand/hermes-plugin/nikke-tracker --enable
 - 校核写回：详情页「校核」写上述 `targets.json`，写前备份到 `<profile>/data/nikke/targets.json.bak`。
 - 收藏：`<profile>/data/nikke/dashboard_state.json`，不写进进度。
 - 头像缓存：`<profile>/data/nikke/portraits/`，运行时不联网。
-- 每次保存后重新渲染 `main/游戏与联机/nikke.md`（内容不变时跳过写入）。
+- GameKee 评分快照：`<profile>/data/nikke/gamekee_ratings.json`（评测榜全量约 206 人）。
+- GameKee 评测缓存：`<profile>/data/nikke/gamekee_eval/<content_id>.json`，原始解析结果，避免重复抓取。
+- 同步状态：`<profile>/data/nikke/gamekee_state.json`（上次成功、下次时间、冷却、待抓队列）。
+- 每次保存后重新渲染 `main/游戏与联机/nikke.md`（内容不变时跳过写入）；定时同步有变更时也会重渲染。
 
 内置文件（随插件仓库分发，只读）：
 
 ```
-dashboard/nikke_lib/           # nikke_db / nikke_advisor / nikke_obsidian（2026-11-13 从技能同步）
+dashboard/nikke_lib/           # nikke_gamekee / nikke_db / nikke_advisor / nikke_obsidian
 references/targets.json        # 一图流目标库（86 角色，含 guide_date）
+references/gamekee_names.json  # 一图流昵称 -> GameKee content_id（重装白雪、人妻D 等）
 references/interception-teams.md
 references/solo-raid-teams.md
 ```
+
+## GameKee 评测同步
+
+- **角色测评**来自 GameKee 评测榜 `https://www.gamekee.com/nikke/rating/tier`（`/v1/entry/nikke-strength-list`），写入每个角色的 `ratings`（综合/推图/Boss/PVP/涨跌）并更新 `tier`；校核手动改过的梯度记 `tier_source=manual`，定时任务不再覆盖。
+- **养成建议**来自角色评测页 `https://www.gamekee.com/nikke/<content_id>?tab=pc` 的 `evaluation/<content_id>/eq.json`：技能加点、魔方、收藏品、主/副词条、推荐面板、评测摘要与配队。
+- 定时任务每天检查一次（默认 24h + 0–2h 抖动），先拉评测榜，再按队列抓评测页；每个 host 最小间隔 `www 8s / api-cdn 30s`，单次最多抓 3 个评测页，遇到 567/403/429 进入 30m→2h→8h→24h 退避。
+- **存量 86 个一图流角色**：定时任务只更新评分/梯度，不覆盖技能、魔方、收藏品和词条建议；需要切换成 GameKee 建议时，在详情页「校核」点 **GameKee 更新养成建议**。
+- **新角色**：评测榜中缺失的角色会全部加入看板；综合 T0–T2 的自动抓一次评测页，T3/仓管只入看板（需要时手动抓）。
+- 手动排障：
+
+```bash
+python3 scripts/gamekee_sync.py --status
+python3 scripts/gamekee_sync.py --once --force
+python3 scripts/gamekee_sync.py --refresh "迪塞尔：冬日甜心"
+```
+
+可在插件设置里调整 `gamekee_sync`：`enabled`、`interval_hours`、`min_request_seconds`、`min_eval_seconds`、`max_evals_per_run`、`eval_tier_max`、`daily_request_limit`。
 
 `dashboard/nikke_lib` 是插件私有副本，技能保留自己的脚本；两者只在 `player_progress.json` 的格式上兼容，升级攻略时各改各的。
 
@@ -88,12 +109,15 @@ python3 scripts/resolve_portraits.py --only 小红帽 --force
 
 详情页「目标基准」 → **校核** 可改：
 
-- 梯度 T0/T1/T2
+- 梯度 T0 / T0.5 / T1 / T1.5 / T2 / T3 / T4 / 仓管
 - 技能 1 / 2 / 爆裂
 - 主词条（优先刷）
 - 副词条（有更好）
 - 校核说明 / 来源备注
 - 头像名称（图鉴匹配用，抓不到头像时填 GameKee 中文名或 Prydwen 英文名）
+- GameKee 名称（评测匹配用，抓不到评测时填角色名，如「迪塞尔：冬日甜心」）
+
+面板顶部有 **GameKee 更新养成建议**：从该角色的评测页抓取技能/魔方/收藏品/词条建议，覆盖当前养成建议并标 `guide_source=gamekee`；不会改动其它角色。请求带全局流控，被拦截时会提示冷却时间。
 
 保存后写回 `data/nikke/targets.json`，并重渲染 `nikke.md`。旧字段 `affix_priority/affix_targets/affix_targets_max` 只作历史默认值，面板展示以 `affix_main/affix_sub/affix_note` 为准；不会再显示默认 8 词条。
 
@@ -115,13 +139,16 @@ python3 scripts/resolve_portraits.py --only 小红帽 --force
 | PUT | `/state` |
 | POST | `/render` |
 | GET | `/teams` |
+| GET | `/sync/status` |
+| POST | `/sync/run` |
+| POST | `/evaluation/refresh` |
 | GET | `/portrait/{key}` |
 | POST | `/portrait/fetch` |
 | POST | `/portrait/upload` |
 
 写入用 `fcntl.flock` + `rev`（progress 文件的 sha1 前 12 位）防并发覆盖；`/gear/batch` 请求体为 `{"name","rev","pieces":{slot:{"level","slots"}}}`，先全量校验再一次性写入，任一件非法则四件都不落盘。服务端会显式覆盖三槽的 `locked`，以绕开 `update_gear` 只加锁不清锁的行为。
 
-`/bootstrap` 只返回墙页摘要（不含每角色详情，约 40 KB），详情按需从 `/detail` 加载并在前端缓存。
+`/bootstrap` 只返回墙页摘要（不含每角色详情，2026-11 扩到评测榜全量后约 120 KB），详情按需从 `/detail` 加载并在前端缓存。
 
 ## 测试
 

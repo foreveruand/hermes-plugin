@@ -127,6 +127,26 @@ def teams():
     return _call(core.teams)
 
 
+@router.get("/sync/status")
+def sync_status():
+    return _call(core.gamekee_status)
+
+
+@router.post("/sync/run")
+def sync_run(body: dict[str, Any] | None = Body(default=None)):
+    payload = body or {}
+    return _call(core.sync_gamekee, bool(payload.get("force")))
+
+
+@router.post("/evaluation/refresh")
+def refresh_evaluation(body: dict[str, Any] = Body(...)):
+    return _call(
+        core.refresh_evaluation,
+        body.get("name", ""),
+        body.get("targets_rev"),
+    )
+
+
 @router.post("/portrait/upload")
 def upload_portrait(body: dict[str, Any] = Body(...)):
     return _call(core.save_portrait, body.get("name", ""), body.get("data_url", ""))

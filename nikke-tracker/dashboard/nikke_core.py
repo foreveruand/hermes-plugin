@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -61,12 +62,36 @@ if str(_DASHBOARD_DIR) not in sys.path:
 
 from nikke_lib import nikke_advisor as advisor  # noqa: E402
 from nikke_lib import nikke_db as db  # noqa: E402
+from nikke_lib import nikke_gamekee as gamekee  # noqa: E402
 from nikke_lib import nikke_obsidian as obsidian  # noqa: E402
 
-MODULES = SimpleNamespace(db=db, advisor=advisor, obsidian=obsidian, root=PLUGIN_ROOT)
+MODULES = SimpleNamespace(
+    db=db, advisor=advisor, obsidian=obsidian, gamekee=gamekee, root=PLUGIN_ROOT
+)
 _PORTRAIT_LOCK = threading.Lock()
 _TARGETS_LOCK = threading.Lock()
 _PROCESS_LOCK = threading.RLock()
+_GAMEKEE_RUN_LOCK = threading.Lock()
+_GAMEKEE_CONFIG = dict(gamekee.DEFAULT_SYNC_CONFIG)
+_GAMEKEE_CONFIG_LOCK = threading.Lock()
+
+
+def set_gamekee_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge host-provided settings over the defaults for this process."""
+    global _GAMEKEE_CONFIG
+    merged = dict(gamekee.DEFAULT_SYNC_CONFIG)
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if key in merged and value is not None:
+                merged[key] = value
+    with _GAMEKEE_CONFIG_LOCK:
+        _GAMEKEE_CONFIG = merged
+    return dict(merged)
+
+
+def gamekee_config() -> dict[str, Any]:
+    with _GAMEKEE_CONFIG_LOCK:
+        return dict(_GAMEKEE_CONFIG)
 
 
 def modules() -> SimpleNamespace:
@@ -223,6 +248,86 @@ def write_lock(timeout: float = 10.0):
             handle.close()
 
 
+@contextmanager
+def targets_write_lock(timeout: float = 10.0):
+    """Cross-process lock for the mutable targets baseline.
+
+    The scheduled GameKee sync runs in the gateway/plugin-host process while the
+    dashboard serves requests from another one; both rewrite ``targets.json``.
+    """
+    data_dir().mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir() / ".targets.lock"
+    with _TARGETS_LOCK:
+        handle = lock_path.open("a+b")
+        fcntl = None
+        try:
+            try:
+                import fcntl as _fcntl  # type: ignore
+
+                fcntl = _fcntl
+            except ImportError:
+                fcntl = None
+            if fcntl is not None:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() > deadline:
+                            raise ServiceUnavailable("目标库正在更新，请稍后重试")
+                        time.sleep(0.05)
+            yield
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
+
+
+@contextmanager
+def scheduler_lock(timeout: float = 0.0):
+    """Only one host performs a scheduled sync at a time."""
+    data_dir().mkdir(parents=True, exist_ok=True)
+    path = data_dir() / gamekee.GameKeeStore.SCHEDULER_LOCK
+    handle = path.open("a+b")
+    fcntl = None
+    acquired = False
+    try:
+        try:
+            import fcntl as _fcntl  # type: ignore
+
+            fcntl = _fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
+        else:
+            acquired = _GAMEKEE_RUN_LOCK.acquire(blocking=timeout > 0)
+        yield acquired
+    finally:
+        if acquired:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            else:
+                _GAMEKEE_RUN_LOCK.release()
+        handle.close()
+
+
 # ---------------------------------------------------------------------------
 # normalisation
 # ---------------------------------------------------------------------------
@@ -336,6 +441,21 @@ def requirement_info(target: dict[str, Any], doc: dict[str, Any]) -> dict[str, A
     db = modules().db
     scale = db.affix_scale(doc)
 
+    if target.get("advice_status") in ("pending", "none") and not target.get("affix_main"):
+        reason = (
+            "养成建议待抓取（GameKee 评测还没同步，可在校核里手动更新）"
+            if target.get("advice_status") == "pending"
+            else "该角色未自动抓取 GameKee 评测（T3/仓管），可在校核里手动更新"
+        )
+        return {
+            "text": reason,
+            "affixes": [],
+            "sub_affixes": [],
+            "no_requirement": False,
+            "known": False,
+            "advice_status": target.get("advice_status"),
+        }
+
     # Explicit fields from the latest one-image guide win over note parsing.
     explicit_main = target.get("affix_main")
     explicit_sub = target.get("affix_sub")
@@ -418,6 +538,14 @@ def public_target(target: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]
 
 def _slot_meta() -> list[dict[str, str]]:
     return [{"key": slot, "label": SLOT_LABELS[slot]} for slot in SLOTS]
+
+
+def _advice_ready(target: dict[str, Any]) -> bool:
+    """True when a target has usable advice (legacy one-image or GameKee)."""
+    status = target.get("advice_status")
+    if status in ("pending", "none"):
+        return False
+    return True
 
 
 def _trim_diag(diag: dict[str, Any]) -> dict[str, Any]:
@@ -698,7 +826,11 @@ def bootstrap() -> dict[str, Any]:
     for target in doc.get("characters", []):
         name = target["name"]
         entry = entries.get(name)
-        diag = advisor.diagnose(entry, target, scale) if entry else None
+        diag = (
+            advisor.diagnose(entry, target, scale)
+            if entry and _advice_ready(target)
+            else None
+        )
         item: dict[str, Any] = {
             "name": name,
             "en": target.get("en", ""),
@@ -724,6 +856,7 @@ def bootstrap() -> dict[str, Any]:
                 else None
             ),
             "portrait": portrait_info(name, portrait_index),
+            "ratings": target.get("ratings") or {},
         }
         characters.append(item)
 
@@ -770,7 +903,11 @@ def _detail_payload(
 ) -> dict[str, Any]:
     """Build the browser payload from already-loaded objects."""
     scale = modules().db.affix_scale(doc)
-    diag = modules().advisor.diagnose(entry, target, scale) if entry else None
+    diag = (
+        modules().advisor.diagnose(entry, target, scale)
+        if entry and _advice_ready(target)
+        else None
+    )
     payload: dict[str, Any] = {
         "rev": rev,
         "targets_rev": targets_rev,
@@ -1042,11 +1179,26 @@ def _derived_affix_note(main: list[str], sub: list[str]) -> str:
     return "主: " + text(main) + " | 副: " + text(sub)
 
 
+def _write_targets_doc(doc: dict[str, Any], *, backup: bool = True) -> Path:
+    path = targets_path()
+    try:
+        data_dir().mkdir(parents=True, exist_ok=True)
+        if backup and path.is_file():
+            shutil.copy2(path, data_dir() / "targets.json.bak")
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    modules().db.invalidate_targets_cache()
+    return path
+
+
 def save_target(name: str, body: dict[str, Any], targets_rev: str | None = None) -> dict[str, Any]:
     """Manually correct a target's tier/skills/main-sub affixes, notes and
     the catalogue name used to resolve its portrait."""
     db = modules().db
-    with _TARGETS_LOCK:
+    with targets_write_lock():
         doc = db.load_targets()
         current = targets_revision()
         if targets_rev is not None and str(targets_rev) != current:
@@ -1057,8 +1209,8 @@ def save_target(name: str, body: dict[str, Any], targets_rev: str | None = None)
             raise NotFound(str(exc)) from exc
 
         tier = str(body.get("tier", target.get("tier", ""))).strip().upper()
-        if tier not in ("T0", "T1", "T2"):
-            raise ValueError("梯度只能是 T0 / T1 / T2")
+        if tier not in gamekee.TIER_OPTIONS:
+            raise ValueError("梯度只能是 " + " / ".join(gamekee.TIER_OPTIONS))
         skills = db.parse_skills(body["skills"]) if "skills" in body else list(target.get("skills") or [10, 10, 10])
         scale = db.affix_scale(doc)
         if "affix_main" in body:
@@ -1082,14 +1234,38 @@ def save_target(name: str, body: dict[str, Any], targets_rev: str | None = None)
             if "portrait_name" in body
             else str(target.get("portrait_name") or "")
         )
+        gamekee_name = (
+            _clean_text(body.get("gamekee_name"), "GameKee 名称", 120)
+            if "gamekee_name" in body
+            else str(target.get("gamekee_name") or "")
+        )
+        gamekee_content_id = str(target.get("gamekee_content_id") or "")
+        if "gamekee_content_id" in body:
+            raw_cid = str(body.get("gamekee_content_id") or "").strip()
+            if raw_cid and not raw_cid.isdigit():
+                raise ValueError("GameKee 内容 ID 只能是数字")
+            gamekee_content_id = raw_cid
+        elif "gamekee_name" in body and gamekee_name != str(target.get("gamekee_name") or ""):
+            # A new catalogue name invalidates the old id; the next sync or
+            # manual refresh resolves it again.
+            gamekee_content_id = ""
+            target.pop("gamekee_content_id", None)
 
         target["tier"] = tier
+        ratings_overall = (target.get("ratings") or {}).get("overall")
+        if ratings_overall:
+            target["tier_source"] = "gamekee" if tier == ratings_overall else "manual"
+        elif "tier" in body and tier != str(target.get("tier") or ""):
+            target["tier_source"] = "manual"
         target["skills"] = skills
         target["affix_main"] = main
         target["affix_sub"] = sub
         target["affix_note"] = affix_note
         target["note"] = note
         target["portrait_name"] = portrait_name
+        target["gamekee_name"] = gamekee_name
+        if gamekee_content_id:
+            target["gamekee_content_id"] = int(gamekee_content_id)
         # Keep the 8/12 target counts intact for the advisor's score and the
         # skill's schema; just make sure the corrected main/sub affixes are
         # included in the priority list.
@@ -1099,16 +1275,7 @@ def save_target(name: str, body: dict[str, Any], targets_rev: str | None = None)
                 priority.append(affix)
         target["affix_priority"] = priority
 
-        path = targets_path()
-        try:
-            data_dir().mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, data_dir() / "targets.json.bak")
-        except OSError:
-            pass
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-        db.invalidate_targets_cache()
+        _write_targets_doc(doc)
         new_rev = targets_revision()
 
     render_result = render()
@@ -1212,6 +1379,477 @@ def set_favorites(names: Any) -> dict[str, Any]:
         state["favorites"] = out
         _save_state(state)
     return state
+
+
+# ---------------------------------------------------------------------------
+# GameKee rating / evaluation sync
+# ---------------------------------------------------------------------------
+_SYNC_THREAD_LOCK = threading.Lock()
+
+
+def _until_iso(value: Any) -> float:
+    stamp = modules().gamekee.parse_iso(value)
+    return max(0.0, stamp.timestamp() - time.time()) if stamp else 0.0
+
+
+def _gamekee_store() -> Any:
+    return modules().gamekee.GameKeeStore()
+
+
+def _gamekee_index(doc: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_cid: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+    by_alias: dict[str, dict[str, Any]] = {}
+    for target in doc.get("characters") or []:
+        cid = str(target.get("gamekee_content_id") or "").strip()
+        if cid:
+            by_cid[cid] = target
+        official = [
+            target.get("name"),
+            target.get("gamekee_name"),
+            target.get("en"),
+        ]
+        for key in official:
+            normalized = modules().gamekee.norm_name(key)
+            if normalized:
+                by_name.setdefault(normalized, target)
+        for key in [target.get("portrait_name"), *(target.get("aliases") or [])]:
+            normalized = modules().gamekee.norm_name(key)
+            if normalized:
+                by_alias.setdefault(normalized, target)
+    # Curated ids for one-image-guide nicknames; only used when the target has
+    # no id yet and no official name match.
+    name_map = modules().gamekee.load_name_map()
+    if name_map:
+        by_target_name = {target.get("name"): target for target in doc.get("characters") or []}
+        for name, content_id in name_map.items():
+            target = by_target_name.get(name)
+            if target is not None:
+                by_cid.setdefault(str(content_id), target)
+    return by_cid, by_name, by_alias
+
+
+def _match_gamekee_item(
+    item: dict[str, Any],
+    by_cid: dict[str, dict[str, Any]],
+    by_name: dict[str, dict[str, Any]],
+    by_alias: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    cid = str(item.get("content_id") or "")
+    if cid and cid in by_cid:
+        return by_cid[cid]
+    normalized = modules().gamekee.norm_name(item.get("name"))
+    if not normalized:
+        return None
+    # Official names win over one-image-guide aliases: a base character such as
+    # ``桃乐丝`` must not steal the entry of ``桃乐丝:机缘巧遇`` via the alias.
+    return by_name.get(normalized) or by_alias.get(normalized)
+
+
+def _merge_ratings(
+    doc: dict[str, Any],
+    items: list[dict[str, Any]],
+    config: dict[str, Any],
+    today: str,
+) -> tuple[bool, list[str], list[str], int]:
+    gamekee = modules().gamekee
+    by_cid, by_name, by_alias = _gamekee_index(doc)
+    added: list[str] = []
+    queue: list[str] = []
+    updated = 0
+    changed = False
+    max_tier = str(config.get("eval_tier_max") or "T2")
+
+    for item in items:
+        target = _match_gamekee_item(item, by_cid, by_name, by_alias)
+        cid = str(item.get("content_id") or "")
+        existing_cid = str((target or {}).get("gamekee_content_id") or "")
+        if target is not None and existing_cid and existing_cid != cid:
+            # A short alias (``桃乐丝``) matched a variant entry.  They are
+            # different characters in the tier board, so add the second one.
+            target = None
+        if target is not None and existing_cid == cid and cid in by_cid:
+            # Same content seen twice (duplicate row); keep the best ratings.
+            pass
+
+        is_new = target is None
+        global_rating = (item.get("ratings") or {}).get("overall", "")
+        wants_advice = gamekee.advice_allowed(global_rating, max_tier)
+        if is_new:
+            target = gamekee.build_new_target(item, advice_pending=wants_advice, today=today)
+            doc["characters"].append(target)
+            added.append(target["name"])
+            by_cid[cid] = target
+            changed = True
+        elif gamekee.update_target_ratings(target, item, today):
+            updated += 1
+            changed = True
+
+        if cid and (
+            (is_new and wants_advice)
+            or target.get("advice_status") == "pending"
+        ):
+            if cid not in queue:
+                queue.append(cid)
+
+    if changed:
+        doc["ratings_updated"] = today
+        doc["ratings_source"] = gamekee.TIER_PAGE
+    return changed, added, queue, updated
+
+
+def _target_by_content_id(doc: dict[str, Any], content_id: Any) -> dict[str, Any] | None:
+    cid = str(content_id or "")
+    for target in doc.get("characters") or []:
+        if str(target.get("gamekee_content_id") or "") == cid:
+            return target
+    return None
+
+
+def _content_id_for_target(target: dict[str, Any], store: Any) -> str:
+    raw = str(target.get("gamekee_content_id") or "").strip()
+    if raw.isdigit():
+        return raw
+    ratings = store.load_ratings().get("items") or {}
+    keys = {
+        modules().gamekee.norm_name(value)
+        for value in (
+            target.get("name"),
+            target.get("gamekee_name"),
+            target.get("en"),
+            target.get("portrait_name"),
+            *(target.get("aliases") or []),
+        )
+        if value
+    }
+    for item in ratings.values():
+        if not isinstance(item, dict):
+            continue
+        if modules().gamekee.norm_name(item.get("name")) in keys:
+            cid = str(item.get("content_id") or "")
+            if cid.isdigit():
+                return cid
+    return ""
+
+
+def _process_pending_evals(
+    client: Any,
+    store: Any,
+    config: dict[str, Any],
+    today: str,
+) -> tuple[int, int, str]:
+    """Fetch queued evaluation pages, at most ``max_evals_per_run`` each run."""
+    gamekee = modules().gamekee
+    state = store.load_state()
+    pending = [str(x) for x in (state.get("pending_eval") or []) if str(x).isdigit()]
+    failures = state.get("eval_failures") if isinstance(state.get("eval_failures"), dict) else {}
+    limit = max(0, int(config.get("max_evals_per_run") or 0))
+    done = 0
+    failed = 0
+    error = ""
+    attempts = 0
+    while pending and attempts < limit:
+        attempts += 1
+        cid = pending[0]
+        try:
+            parsed = client.fetch_eval(cid, allow_wait=True)
+        except gamekee.GameKeeBlocked as exc:
+            error = str(exc)
+            break
+        except gamekee.GameKeeRateLimited as exc:
+            error = str(exc)
+            break
+        except gamekee.GameKeeError as exc:
+            count = int(failures.get(cid, 0) or 0) + 1
+            failures[cid] = count
+            pending.pop(0)
+            if count < 3:
+                pending.append(cid)
+            failed += 1
+            error = str(exc)
+            continue
+        if parsed is None:
+            pending.pop(0)
+            failures.pop(cid, None)
+            continue
+        try:
+            store.save_eval(cid, parsed)
+            with targets_write_lock():
+                doc = modules().db.load_targets()
+                target = _target_by_content_id(doc, cid)
+                if target is not None:
+                    note = str(target.get("note") or "")
+                    replace_note = not note.startswith("来源: GameKee 评测")
+                    modules().gamekee.apply_evaluation(
+                        target, parsed, today=today, replace_note=replace_note
+                    )
+                    # Only advices change here; write even when the comparison
+                    # says "same" on the first pass so advice_status is persisted.
+                    _write_targets_doc(doc)
+            pending.pop(0)
+            failures.pop(cid, None)
+            done += 1
+        except Exception as exc:  # noqa: BLE001 - one bad entry must not stop the queue
+            failed += 1
+            error = str(exc)
+            pending.pop(0)
+
+    state = store.load_state()
+    state["pending_eval"] = pending
+    state["eval_failures"] = failures
+    store.save_state(state)
+    return done, failed, error
+
+
+def sync_gamekee(force: bool = False, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fetch the tier board, merge ratings, then drain a slice of the eval queue."""
+    gamekee = modules().gamekee
+    cfg = set_gamekee_config(config) if config is not None else gamekee_config()
+    store = _gamekee_store()
+    now = time.time()
+    state = store.load_state()
+
+    if not cfg.get("enabled", True) and not force:
+        return {"ok": True, "skipped": "disabled", "status": gamekee_status()}
+    blocked = _until_iso(state.get("blocked_until"))
+    if blocked > 0:
+        return {
+            "ok": True,
+            "skipped": "blocked",
+            "retry_after": round(blocked, 1),
+            "status": gamekee_status(),
+        }
+    if not force:
+        due = gamekee.parse_iso(state.get("next_due"))
+        due_now = due is None or due.timestamp() <= now
+    else:
+        due_now = True
+    pending_state = [x for x in (state.get("pending_eval") or []) if str(x).isdigit()]
+    if not due_now and not pending_state:
+        return {"ok": True, "skipped": "not_due", "status": gamekee_status()}
+
+    if not _SYNC_THREAD_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": "busy", "status": gamekee_status()}
+    try:
+        with scheduler_lock() as acquired:
+            if not acquired:
+                return {"ok": True, "skipped": "busy", "status": gamekee_status()}
+
+            client = gamekee.GameKeeClient(store=store, config=cfg)
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if not due_now:
+                # Ratings are fresh, but newly added characters may still be
+                # waiting for their one evaluation fetch.
+                done, failed, eval_error = _process_pending_evals(client, store, cfg, today)
+                result = {
+                    "ok": True,
+                    "skipped": "not_due",
+                    "evals_done": done,
+                    "evals_failed": failed,
+                    "evals_pending": len(store.load_state().get("pending_eval") or []),
+                    "status": gamekee_status(),
+                }
+                if done:
+                    result["render"] = render()
+                if eval_error:
+                    result["warning"] = eval_error
+                return result
+
+            state = store.load_state()
+            state["last_run"] = gamekee.iso_now(now)
+            store.save_state(state)
+
+            try:
+                items = client.fetch_strength()
+            except gamekee.GameKeeBlocked as exc:
+                state = store.load_state()
+                state["last_error"] = str(exc)
+                state["next_due"] = gamekee.iso_now(time.time() + max(3600.0, exc.retry_after))
+                store.save_state(state)
+                return {
+                    "ok": False,
+                    "error": str(exc),
+                    "retry_after": round(exc.retry_after, 1),
+                    "status": gamekee_status(),
+                }
+            except gamekee.GameKeeRateLimited as exc:
+                state = store.load_state()
+                state["last_error"] = str(exc)
+                state["next_due"] = gamekee.iso_now(time.time() + 3600.0)
+                store.save_state(state)
+                return {"ok": True, "skipped": "rate_limited", "retry_after": round(exc.retry_after, 1), "status": gamekee_status()}
+            except gamekee.GameKeeError as exc:
+                state = store.load_state()
+                state["last_error"] = str(exc)
+                state["next_due"] = gamekee.iso_now(time.time() + 3600.0)
+                store.save_state(state)
+                return {"ok": False, "error": str(exc), "status": gamekee_status()}
+
+            store.save_ratings(gamekee.ratings_snapshot(items, today))
+
+            with targets_write_lock():
+                doc = modules().db.load_targets()
+                changed, added, queue, updated = _merge_ratings(doc, items, cfg, today)
+                if changed:
+                    _write_targets_doc(doc)
+
+            state = store.load_state()
+            pending = [str(x) for x in (state.get("pending_eval") or []) if str(x).isdigit()]
+            for cid in queue:
+                if cid not in pending:
+                    pending.append(cid)
+            state["pending_eval"] = pending
+            state["last_error"] = ""
+            store.save_state(state)
+
+            done, failed, eval_error = _process_pending_evals(client, store, cfg, today)
+
+            state = store.load_state()
+            state["last_success"] = gamekee.iso_now()
+            interval = float(cfg.get("interval_hours") or 24.0)
+            jitter = random.uniform(0.0, 2.0) * 3600.0
+            state["next_due"] = gamekee.iso_now(time.time() + max(3600.0, interval * 3600.0) + jitter)
+            state["last_error"] = eval_error or ""
+            state["stats"] = {
+                "ratings": len(items),
+                "targets_added": len(added),
+                "targets_updated": updated,
+                "evals_done": done,
+                "evals_failed": failed,
+                "evals_pending": len(state.get("pending_eval") or []),
+            }
+            store.save_state(state)
+            result = {
+                "ok": True,
+                "ratings": len(items),
+                "added": added,
+                "updated": updated,
+                "evals_done": done,
+                "evals_failed": failed,
+                "evals_pending": len(state.get("pending_eval") or []),
+                "status": gamekee_status(),
+            }
+            if changed or done:
+                result["render"] = render()
+            if eval_error:
+                result["warning"] = eval_error
+            return result
+    finally:
+        _SYNC_THREAD_LOCK.release()
+
+
+def refresh_evaluation(name: str, targets_rev: str | None = None) -> dict[str, Any]:
+    """Fetch one character's evaluation page and replace its advice."""
+    gamekee = modules().gamekee
+    db = modules().db
+    doc = db.load_targets()
+    try:
+        target = db.resolve_target(name, doc)
+    except KeyError as exc:
+        raise NotFound(str(exc)) from exc
+    canonical = target["name"]
+    store = _gamekee_store()
+    content_id = _content_id_for_target(target, store)
+    if not content_id:
+        raise PluginError(
+            "该角色还没有匹配到 GameKee 条目。请在校核里填写「GameKee 名称」或内容 ID 后再更新。"
+        )
+    client = gamekee.GameKeeClient(store=store, config=gamekee_config())
+    try:
+        parsed = client.fetch_eval(content_id, allow_wait=False)
+    except gamekee.GameKeeBlocked as exc:
+        raise ServiceUnavailable(
+            f"{exc}（约 {max(1, int(exc.retry_after // 60))} 分钟后可重试）"
+        ) from exc
+    except gamekee.GameKeeRateLimited as exc:
+        raise ServiceUnavailable(
+            f"GameKee 请求冷却中，约 {max(1, int(exc.retry_after))} 秒后再试"
+        ) from exc
+    except gamekee.GameKeeError as exc:
+        raise PluginError(str(exc)) from exc
+    if parsed is None:
+        raise PluginError("该角色在 GameKee 上没有可用的评测数据")
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    store.save_eval(content_id, parsed)
+    with targets_write_lock():
+        current = targets_revision()
+        if targets_rev is not None and str(targets_rev) != current:
+            raise Conflict("目标库已被其他页面更新，请刷新后重试")
+        doc = db.load_targets()
+        try:
+            target = db.resolve_target(canonical, doc)
+        except KeyError as exc:
+            raise NotFound(str(exc)) from exc
+        note = str(target.get("note") or "")
+        replace_note = not note.startswith("来源: GameKee 评测")
+        gamekee.apply_evaluation(target, parsed, today=today, replace_note=replace_note)
+        _write_targets_doc(doc)
+        new_rev = targets_revision()
+
+    state = store.load_state()
+    state["pending_eval"] = [
+        cid for cid in (state.get("pending_eval") or []) if str(cid) != str(content_id)
+    ]
+    if isinstance(state.get("eval_failures"), dict):
+        state["eval_failures"].pop(str(content_id), None)
+    store.save_state(state)
+
+    render_result = render()
+    payload = detail(canonical)
+    payload["targets_rev"] = new_rev
+    payload["render"] = render_result
+    return {"ok": True, **payload}
+
+
+def gamekee_status() -> dict[str, Any]:
+    gamekee = modules().gamekee
+    store = _gamekee_store()
+    state = store.load_state()
+    ratings = store.load_ratings()
+    cfg = gamekee_config()
+    blocked = _until_iso(state.get("blocked_until"))
+    counts = {"total": 0, "advice_done": 0, "advice_pending": 0, "advice_none": 0, "advice_legacy": 0}
+    try:
+        doc = modules().db.load_targets()
+        characters = doc.get("characters") or []
+        counts["total"] = len(characters)
+        for target in characters:
+            status = target.get("advice_status")
+            if status == "done":
+                counts["advice_done"] += 1
+            elif status == "pending":
+                counts["advice_pending"] += 1
+            elif status == "none":
+                counts["advice_none"] += 1
+            else:
+                counts["advice_legacy"] += 1
+    except Exception:
+        pass
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "last_run": state.get("last_run", ""),
+        "last_success": state.get("last_success", ""),
+        "next_due": state.get("next_due", ""),
+        "blocked_until": state.get("blocked_until", ""),
+        "blocked_seconds": round(blocked, 1),
+        "block_reason": state.get("block_reason", ""),
+        "last_error": state.get("last_error", ""),
+        "pending_eval": len(state.get("pending_eval") or []),
+        "ratings": {
+            "count": int(ratings.get("count") or len(ratings.get("items") or {})),
+            "fetched_at": ratings.get("fetched_at", ""),
+            "source": gamekee.TIER_PAGE,
+        },
+        "targets": counts,
+        "config": {
+            "interval_hours": cfg.get("interval_hours"),
+            "min_request_seconds": cfg.get("min_request_seconds"),
+            "min_eval_seconds": cfg.get("min_eval_seconds"),
+            "max_evals_per_run": cfg.get("max_evals_per_run"),
+            "eval_tier_max": cfg.get("eval_tier_max"),
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1359,8 +1997,10 @@ def health() -> dict[str, Any]:
             "data": str(data_dir()),
             "targets": len(doc.get("characters", [])),
             "guide_date": doc.get("guide_date", ""),
+            "ratings_updated": doc.get("ratings_updated", ""),
             "owned": len(progress.get("characters", {})),
             "rev": revision(),
+            "gamekee": gamekee_status(),
         }
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
@@ -1375,10 +2015,13 @@ __all__ = [
     "bootstrap",
     "detail",
     "fetch_portrait",
+    "gamekee_config",
+    "gamekee_status",
     "health",
     "load_state",
     "parse_markdown_blocks",
     "public_target",
+    "refresh_evaluation",
     "requirement_info",
     "portrait_file",
     "remove_character",
@@ -1388,6 +2031,8 @@ __all__ = [
     "save_portrait",
     "save_target",
     "set_favorites",
+    "set_gamekee_config",
+    "sync_gamekee",
     "targets_revision",
     "teams",
 ]
