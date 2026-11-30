@@ -533,9 +533,11 @@ def test_schema_creates_reader_tables(api, tmp_path):
         )
     }
     cols = {r[1] for r in conn.execute("PRAGMA table_info(subscriptions)")}
+    cover_cols = {r[1] for r in conn.execute("PRAGMA table_info(article_covers)")}
     conn.close()
-    assert {"article_notes", "translate_config", "article_translations"} <= names
+    assert {"article_notes", "translate_config", "article_translations", "article_covers"} <= names
     assert "visible_in_panel" in cols
+    assert "embed_url" in cover_cols
 
 
 def test_batch_mark_read_and_unread(api, tmp_path):
@@ -730,3 +732,395 @@ def test_translate_article_without_llm_returns_503(api, tmp_path):
     with pytest.raises(api.HTTPException) as exc:
         api.translate_article(2, {"target_language": "zh-CN"})
     assert exc.value.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# 本轮改动：订阅人、接收端绑定、游标分页/排序、筛选已读、OPML
+# ---------------------------------------------------------------------------
+
+def test_add_subscriber_backfills_existing_articles(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    result = api.add_subscriber(2, {"umo": "telegram:300"})
+    assert result["ok"] is True
+    assert result["remaining_subscribers"] == 1
+    assert result["subscription_stopped"] is False
+    assert result["subscriber"]["adapter_type"] == "telegram"
+    assert result["backfilled"] == 2
+
+    conn = sqlite3.connect(db)
+    rows = conn.execute(
+        "SELECT article_id FROM article_sent WHERE subscriber_id = ? ORDER BY article_id",
+        (result["subscriber"]["id"],),
+    ).fetchall()
+    conn.close()
+    assert [r[0] for r in rows] == [1, 2]
+    assert api.list_subscribers(2)["subscribers"][0]["umo"] == "telegram:300"
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.add_subscriber(2, {"umo": "telegram:300"})
+    assert exc.value.status_code == 409
+    with pytest.raises(api.HTTPException) as exc:
+        api.add_subscriber(2, {"umo": "bad umo"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.add_subscriber(999, {"umo": "telegram:1"})
+    assert exc.value.status_code == 404
+
+
+def test_board_items_cursor_and_sort(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE articles SET fetched_at = '2026-11-10 10:00:00' WHERE id = 1")
+    conn.execute("UPDATE articles SET fetched_at = '2026-11-10 11:00:00' WHERE id = 2")
+    conn.commit()
+    conn.close()
+
+    newest = api.board_items(view="all", limit=1)
+    assert [i["id"] for i in newest["items"]] == [2]
+    assert newest["sort"] == "newest"
+    second = api.board_items(
+        view="all",
+        limit=1,
+        cursor_fetched_at=newest["items"][0]["fetched_at"],
+        cursor_id=newest["items"][0]["id"],
+    )
+    assert second["cursor_used"] is True
+    assert [i["id"] for i in second["items"]] == [1]
+
+    oldest = api.board_items(view="all", limit=1, sort="oldest")
+    assert [i["id"] for i in oldest["items"]] == [1]
+    older = api.board_items(
+        view="all",
+        limit=1,
+        sort="oldest",
+        cursor_fetched_at=oldest["items"][0]["fetched_at"],
+        cursor_id=oldest["items"][0]["id"],
+    )
+    assert older["cursor_used"] is True
+    assert [i["id"] for i in older["items"]] == [2]
+
+    # 非法 sort 退回最新优先，不报错
+    assert api.board_items(view="all", limit=1, sort="bogus")["items"][0]["id"] == 2
+
+
+def test_read_all_respects_view_and_query(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    # 隐藏的订阅不在「全部标已读」范围内
+    api.update_subscription_visibility(2, {"visible_in_panel": False})
+    assert api.board_read_all({"view": "all"})["marked"] == 0
+    assert api.board_item_detail(2)["read"] is False
+    api.update_subscription_visibility(2, {"visible_in_panel": True})
+
+    # 搜索条件参与范围：只标命中「未推送」的那一篇
+    marked = api.board_read_all({"view": "all", "q": "未推送"})
+    assert marked["ok"] is True and marked["marked"] == 1
+    assert marked["remaining_unread"] == 0
+    assert api.board_item_detail(2)["read"] is True
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_read_all({"view": "bogus"})
+    assert exc.value.status_code == 400
+
+
+def test_opml_export_and_import(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    exported = api.export_opml()
+    assert exported["ok"] is True and exported["count"] == 1
+    assert 'xmlUrl="https://example.com/feed.xml"' in exported["opml"]
+    assert 'text="财经"' in exported["opml"]
+
+    content = """<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>t</title></head><body>
+  <outline text="财经">
+    <outline type="rss" text="重复" xmlUrl="https://example.com/feed.xml" />
+    <outline type="rss" text="新增" xmlUrl="https://example.com/new.xml" />
+  </outline>
+  <outline text="读书">
+    <outline type="rss" text="书评" xmlUrl="https://example.com/books.xml" />
+  </outline>
+</body></opml>"""
+    result = api.import_opml({"content": content})
+    assert result["ok"] is True
+    assert result["created"] == ["新增", "书评"]
+    assert result["groups_created"] == ["读书"]
+    assert [s["url"] for s in result["skipped"]] == ["https://example.com/feed.xml"]
+
+    by_url = {s["url"]: s for s in api.board_subscriptions()["subscriptions"]}
+    assert by_url["https://example.com/new.xml"]["group_id"] == 2
+    assert by_url["https://example.com/books.xml"]["group_id"] not in (1, 2)
+    assert by_url["https://example.com/books.xml"]["interval"] == 5
+    assert by_url["https://example.com/books.xml"]["visible_in_panel"] is True
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.import_opml({"content": "<opml><body><outline text='x'/></body></opml>"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.import_opml({"content": "not xml"})
+    assert exc.value.status_code == 400
+
+
+def test_group_in_all_toggle_scopes_aggregate(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    meta = api.board_meta()
+    assert all(g["in_all"] is True for g in meta["groups"])
+    assert meta["counts"]["total"] == 2
+
+    saved = api.board_set_group_panel(2, {"in_all": False})
+    assert saved == {"ok": True, "group_id": 2, "in_all": False}
+
+    meta = api.board_meta()
+    group2 = [g for g in meta["groups"] if g["id"] == 2][0]
+    assert group2["in_all"] is False
+    assert meta["counts"]["total"] == 0
+    assert api.board_items(view="all")["total"] == 0
+    # 明确选中该分组或订阅时照常显示
+    assert api.board_items(view="all", group_id=2)["total"] == 2
+    assert api.board_items(view="all", subscription_id=2)["total"] == 2
+    # 聚合已读也不会波及被排除的分组
+    assert api.board_read_all({"view": "all"})["marked"] == 0
+    assert api.board_item_detail(2)["read"] is False
+
+    api.board_set_group_panel(2, {"in_all": True})
+    assert api.board_meta()["counts"]["total"] == 2
+    assert api.board_items(view="all")["total"] == 2
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_group_panel(2, {"in_all": "yes"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_group_panel(999, {"in_all": False})
+    assert exc.value.status_code == 404
+
+
+def _add_video_article(db: Path, link: str) -> int:
+    conn = sqlite3.connect(db)
+    cur = conn.execute(
+        "INSERT INTO articles (subscription_id, title, link, image_urls) "
+        "VALUES (2, '视频条目', ?, '')",
+        (link,),
+    )
+    conn.commit()
+    new_id = cur.lastrowid
+    conn.close()
+    return new_id
+
+
+def test_pornhub_cover_and_embed(api, tmp_path, monkeypatch):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    video_id = _add_video_article(
+        db, "https://www.pornhub.com/view_video.php?viewkey=0badc0de"
+    )
+
+    item = [i for i in api.board_items(view="all")["items"] if i["id"] == video_id][0]
+    assert item["image"] is None
+    assert item["cover_pending"] is True
+    # 已知站点不用抓页面就能给出播放器
+    assert item["video_embed"] == "https://www.pornhub.com/embed/0badc0de"
+
+    calls = []
+
+    def fake_meta(link):
+        calls.append(link)
+        return "https://cdn.example.com/thumb.jpg", None
+
+    monkeypatch.setattr(api, "_fetch_page_meta", fake_meta)
+    first = api.board_item_cover(video_id)
+    assert first == {
+        "ok": True,
+        "image_url": "https://cdn.example.com/thumb.jpg",
+        "video_embed": "https://www.pornhub.com/embed/0badc0de",
+        "cached": False,
+    }
+    second = api.board_item_cover(video_id)
+    assert second["cached"] is True
+    assert calls == ["https://www.pornhub.com/view_video.php?viewkey=0badc0de"]
+
+    item = [i for i in api.board_items(view="all")["items"] if i["id"] == video_id][0]
+    assert item["image"] == "https://cdn.example.com/thumb.jpg"
+    assert item["cover_pending"] is False
+
+
+def test_generic_link_meta_cover_and_embed(api, tmp_path, monkeypatch):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    video_id = _add_video_article(db, "https://video.example.com/watch/abc123")
+
+    item = [i for i in api.board_items(view="all")["items"] if i["id"] == video_id][0]
+    assert item["cover_pending"] is True
+    assert item["video_embed"] is None
+
+    monkeypatch.setattr(
+        api,
+        "_fetch_page_meta",
+        lambda link: ("https://cdn.example.com/cover.jpg", "https://player.example.com/embed/abc123"),
+    )
+    result = api.board_item_cover(video_id)
+    assert result == {
+        "ok": True,
+        "image_url": "https://cdn.example.com/cover.jpg",
+        "video_embed": "https://player.example.com/embed/abc123",
+        "cached": False,
+    }
+    item = [i for i in api.board_items(view="all")["items"] if i["id"] == video_id][0]
+    assert item["image"] == "https://cdn.example.com/cover.jpg"
+    assert item["video_embed"] == "https://player.example.com/embed/abc123"
+    assert item["cover_pending"] is False
+
+
+def test_link_meta_failure_is_cached(api, tmp_path, monkeypatch):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    other_id = _add_video_article(db, "https://example.com/watch?v=abc123456")
+
+    calls = []
+
+    def fake_meta(link):
+        calls.append(link)
+        return None, None
+
+    monkeypatch.setattr(api, "_fetch_page_meta", fake_meta)
+    assert api.board_item_cover(other_id) == {
+        "ok": True,
+        "image_url": "",
+        "video_embed": None,
+        "cached": False,
+    }
+    assert calls == ["https://example.com/watch?v=abc123456"]
+    item = [i for i in api.board_items(view="all")["items"] if i["id"] == other_id][0]
+    assert item["cover_pending"] is False
+    # failed 之后不再重复请求
+    api.board_item_cover(other_id)
+    assert calls == ["https://example.com/watch?v=abc123456"]
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_item_cover(999)
+    assert exc.value.status_code == 404
+
+
+def test_known_video_link_media(api):
+    player, thumb = api.media.provider_video(
+        api.media.http_parts("https://www.pornhub.com/view_video.php?viewkey=0badc0de")
+    )
+    assert player == "https://www.pornhub.com/embed/0badc0de"
+    assert thumb is None
+    assert api._video_media("https://example.com/watch/1") == (None, None)
+    assert api._video_media("") == (None, None)
+
+
+def test_page_meta_parsing(api, monkeypatch):
+    html = b"""<html><head>
+      <meta property="og:image" content="https://cdn.example.com/a.jpg" />
+      <meta property="og:video:type" content="text/html" />
+      <meta property="og:video:url" content="https://player.example.com/embed/1" />
+      <title>x</title></head><body>...</body></html>"""
+    monkeypatch.setattr(api, "_fetch_page_head", lambda link: html)
+    assert api._fetch_page_meta("https://example.com/a") == (
+        "https://cdn.example.com/a.jpg",
+        "https://player.example.com/embed/1",
+    )
+
+    twitter = b"""<html><head>
+      <meta name="twitter:image" content="https://cdn.example.com/b.jpg" />
+      <meta name="twitter:card" content="player" />
+      <meta name="twitter:player" content="https://player.example.com/embed/2" />
+    </head></html>"""
+    monkeypatch.setattr(api, "_fetch_page_head", lambda link: twitter)
+    assert api._fetch_page_meta("https://example.com/b") == (
+        "https://cdn.example.com/b.jpg",
+        "https://player.example.com/embed/2",
+    )
+
+    # 非 iframe 的视频类型不当作播放器
+    mp4 = b'<html><head><meta property="og:video:type" content="video/mp4" />' \
+          b'<meta property="og:video:url" content="https://cdn.example.com/v.mp4" /></head></html>'
+    monkeypatch.setattr(api, "_fetch_page_head", lambda link: mp4)
+    assert api._fetch_page_meta("https://example.com/c") == (None, None)
+
+    # 非法协议/相对地址丢弃
+    junk = b'<html><head><meta property="og:image" content="javascript:alert(1)" /></head></html>'
+    monkeypatch.setattr(api, "_fetch_page_head", lambda link: junk)
+    assert api._fetch_page_meta("https://example.com/d") == (None, None)
+
+
+def test_page_url_ssrf_guard(api):
+    assert api._is_safe_page_url("http://127.0.0.1/x") is False
+    assert api._is_safe_page_url("http://localhost/x") is False
+    assert api._is_safe_page_url("http://[::1]/x") is False
+    assert api._is_safe_page_url("http://169.254.169.254/x") is False
+    assert api._is_safe_page_url("http://239.524.461.384/x") is False
+    assert api._is_safe_page_url("file:///etc/passwd") is False
+    assert api._is_safe_page_url("javascript:alert(1)") is False
+    assert api._is_safe_page_url("https://example.com/x") is True
+
+
+def test_parse_image_urls_unescapes_and_filters(api):
+    raw = (
+        "https://img.example.com/p?url=x?format=jpg&amp;name=orig|||"
+        "https://cdn.example.com/a.mp4?tag=1|||javascript:alert(1)"
+    )
+    assert api._parse_image_urls(raw) == [
+        "https://img.example.com/p?url=x?format=jpg&name=orig"
+    ]
+    assert api._parse_image_urls('["https://a.example.com/x.jpg"]') == [
+        "https://a.example.com/x.jpg"
+    ]
+    # 缩略图路径里带 .mp4/ 但最终是 .jpg，不能误杀
+    ph = "https://pix.example.com/videos/202611/18/1/original_1.mp4/plain/a.jpg"
+    assert api._parse_image_urls(ph) == [ph]
+
+
+def test_content_cover_and_poster(api, tmp_path, monkeypatch):
+    assert api._content_cover(
+        '<img src="https://cdn.example.com/a.jpg?x=1&amp;y=2">'
+    ) == "https://cdn.example.com/a.jpg?x=1&y=2"
+    assert api._content_cover(
+        '<img src="https://cdn.example.com/v.mp4">'
+        '<video poster="https://cdn.example.com/poster.jpg"></video>'
+    ) == "https://cdn.example.com/poster.jpg"
+    assert api._content_cover("<p>no media</p>") is None
+
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    conn = sqlite3.connect(db)
+    cur = conn.execute(
+        "INSERT INTO articles (subscription_id, title, link, image_urls, content) "
+        "VALUES (2, '视频条目', 'https://video.example.com/watch/abc', '', ?)",
+        (
+            '<video poster="https://img.example.com/poster.jpg" '
+            'src="https://cdn.example.com/v.mp4"></video>',
+        ),
+    )
+    conn.commit()
+    vid = cur.lastrowid
+    conn.close()
+
+    calls = []
+    monkeypatch.setattr(
+        api, "_fetch_page_meta", lambda link: calls.append(link) or (None, None)
+    )
+    result = api.board_item_cover(vid)
+    assert result["image_url"] == "https://img.example.com/poster.jpg"
+    assert result["video_embed"] is None
+    # 正文（poster）已有封面时不再抓目标页
+    assert calls == []
+    assert api.board_item_cover(vid)["cached"] is True
+    assert calls == []

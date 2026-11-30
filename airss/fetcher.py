@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 import feedparser
 
+from .media import content_images
 from .models import RSSArticle
 
 logger = logging.getLogger("airss")
@@ -209,7 +210,7 @@ class RSSFetcher:
                     elif hasattr(detail, "name"):
                         author = detail.name
 
-                image_urls = self._extract_images(content)
+                image_urls = content_images(content, link)
 
                 article = RSSArticle(
                     title=title,
@@ -228,13 +229,6 @@ class RSSFetcher:
                 continue
 
         return articles
-
-    @staticmethod
-    def _extract_images(content: str) -> List[str]:
-        pattern = r'<img[^>]+src=["\']([^"\']+)["\']'
-        matches = re.findall(pattern, content, re.IGNORECASE)
-        return matches[:5]
-
 
 def detect_new_articles(
     articles: List[RSSArticle], existing_guids: Set[str]

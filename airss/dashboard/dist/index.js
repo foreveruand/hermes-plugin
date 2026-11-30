@@ -5,8 +5,9 @@
  * 写订阅/分组的配置字段，绝不碰 articles.is_sent / article_sent 推送语义。
  * 关键约定：点喜欢/不感兴趣/收藏/标已读只就地更新本地 state，
  * 绝不重新拉整个列表（整表刷新会丢失滚动位置）。
- * 列表为瀑布流：流末尾观察器自动加载下一页；停在底部约 2.5 秒后，
- * 把当前真正在视口里的未读条目标已读（滚到底自动已读）。
+ * 列表为瀑布流：流末尾观察器自动加载下一页（(fetched_at, id) 游标）；
+ * 自动已读可开关：只有进入过视口、之后滚出顶部的未读条目会被标记，
+ * 停在列表末尾时只处理此刻仍在屏幕内的条目；另有显式的「标记当前筛选为已读」。
  */
 (function () {
   "use strict";
@@ -22,6 +23,10 @@
   var useState = SDK.hooks.useState;
   var useEffect = SDK.hooks.useEffect;
   var useCallback = SDK.hooks.useCallback || function (f) { return f; };
+  var useToastHook = SDK.hooks.useToast || function () {
+    return { toast: null, showToast: function () {} };
+  };
+  var ToastComp = SDK.components && SDK.components.Toast;
   var el = React.createElement;
 
   var API = "/api/plugins/airss";
@@ -132,11 +137,42 @@
     };
   }
 
+  /* 复制到剪贴板：HTTP 环境下 navigator.clipboard 不可用，
+     退回 textarea + execCommand（仍在点击手势内，浏览器允许）。 */
   function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text);
+    if (
+      window.isSecureContext &&
+      navigator.clipboard &&
+      navigator.clipboard.writeText
+    ) {
+      return navigator.clipboard.writeText(text).catch(function () {
+        return legacyCopy(text);
+      });
     }
-    return Promise.reject(new Error("clipboard unavailable"));
+    return legacyCopy(text);
+  }
+
+  function legacyCopy(text) {
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText =
+        "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      var ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch (e) {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      if (ok) resolve();
+      else reject(new Error("copy failed"));
+    });
   }
 
   var S = {
@@ -209,6 +245,10 @@
       boxShadow: "0 12px 40px rgba(0,0,0,.45)",
     },
     empty: { padding: "48px 16px", textAlign: "center", opacity: 0.75, fontSize: 14 },
+    errorNote: {
+      padding: "6px 9px", borderRadius: 8, fontSize: 12,
+      border: "1px solid rgba(200,60,60,.45)", background: "rgba(200,60,60,.12)",
+    },
     subRow: {
       border: "1px solid rgba(127,127,127,.3)", borderRadius: 10, padding: "10px 12px",
       display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap",
@@ -245,14 +285,6 @@
       padding: "5px 12px", borderRadius: 8, fontSize: 13, cursor: "pointer",
       border: "1px solid rgba(200,60,60,.65)", color: "#e46a6a", background: "transparent",
     },
-    notice: {
-      padding: "8px 10px", borderRadius: 8, fontSize: 13,
-      border: "1px solid rgba(200,140,0,.45)", background: "rgba(200,140,0,.12)",
-    },
-    okNotice: {
-      padding: "8px 10px", borderRadius: 8, fontSize: 13,
-      border: "1px solid rgba(60,160,80,.45)", background: "rgba(60,160,80,.12)",
-    },
     magazineGrid: {
       display: "grid", gap: 16,
       gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))",
@@ -266,18 +298,26 @@
       width: 132, height: "100%", minHeight: 132, objectFit: "cover",
       flexShrink: 0, display: "block",
     },
-    check: {
-      width: 16, height: 16, cursor: "pointer", flexShrink: 0,
-      accentColor: "#5b8def", marginTop: 2,
+    dot: {
+      width: 8, height: 8, borderRadius: "50%", background: "#5b8def",
+      flexShrink: 0, marginTop: 6,
     },
-    selectedCard: {
-      border: "1px solid rgba(80,140,220,.9)",
-      background: "rgba(80,140,220,.10)",
+    dotRead: {
+      background: "transparent", boxShadow: "inset 0 0 0 1px rgba(127,127,127,.45)",
     },
-    batchBar: {
+    detailsBox: {
+      border: "1px solid rgba(127,127,127,.3)", borderRadius: 10,
+      padding: "2px 12px 10px", marginBottom: 10,
+    },
+    summaryRow: {
       display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
-      padding: "8px 10px", marginBottom: 10, borderRadius: 10,
-      border: "1px solid rgba(80,140,220,.55)", background: "rgba(80,140,220,.12)",
+      padding: "8px 0", fontWeight: 700, fontSize: 13,
+    },
+    subActions: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" },
+    groupMeta: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginLeft: "auto" },
+    groupSettings: {
+      display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap",
+      padding: "2px 0 10px", fontSize: 12,
     },
     badgeSoft: {
       fontSize: 11, padding: "1px 7px", borderRadius: 999,
@@ -349,37 +389,175 @@
   function SubscriptionVisibilityToggle(props) {
     var visible = props.visible !== false;
     return el("button", {
-      style: Object.assign({}, S.switchBtn, visible ? S.switchOn : null),
+      style: Object.assign({}, S.switchBtn, {
+        borderColor: visible ? "rgba(60,160,80,.7)" : "rgba(127,127,127,.45)",
+      }, visible ? S.switchOn : null),
       title: visible ? "在展板显示该订阅的文章" : "已在展板隐藏，点击恢复显示",
       onClick: props.onToggle,
     }, visible ? "面板 · 显示" : "面板 · 隐藏");
   }
 
-  /* 批量操作菜单：标记已读 / 未读 / 翻译所选 */
-  function BatchActionsMenu(props) {
-    return el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
-      el("button", {
-        style: S.btn, disabled: props.busy,
-        onClick: props.onMarkRead,
-      }, "标记已读"),
-      el("button", {
-        style: S.btn, disabled: props.busy,
-        onClick: props.onMarkUnread,
-      }, "标记未读"),
-      el("select", {
-        style: S.smallSelect, value: props.lang,
-        onChange: function (e) { props.onLangChange(e.target.value); },
-        disabled: props.busy,
-      }, LANGUAGES.map(function (l) {
-        return el("option", { key: l[0], value: l[0] }, l[1]);
-      })),
-      el("button", {
-        style: S.btn, disabled: props.busy,
-        onClick: function () { props.onTranslate(props.lang); },
-      }, props.busy && props.progress
-        ? "翻译中 " + props.progress.done + "/" + props.progress.total
-        : "翻译所选"),
-      el("button", { style: S.btn, onClick: props.onClear, disabled: props.busy }, "取消选择")
+  /* 订阅分组：默认收起，可折叠；extra 是分组级设置，收起时也保持可见 */
+  function SubGroup(props) {
+    var st = useState(false);
+    var open = st[0], setOpen = st[1];
+    return el("div", { style: S.detailsBox },
+      el("div", { style: S.summaryRow },
+        el("button", {
+          style: Object.assign({}, S.btn, { padding: "0 8px", fontSize: 12 }),
+          onClick: function () { setOpen(!open); },
+          "aria-expanded": open ? "true" : "false",
+          title: open ? "收起分组" : "展开分组",
+        }, open ? "▾" : "▸"),
+        el("span", null, props.name),
+        props.meta
+      ),
+      props.extra || null,
+      open ? el("div", null, props.children) : null
+    );
+  }
+
+  /* 推送接收端管理：查看 / 绑定 / 移除。订阅人显示名不等于接收端。 */
+  function SubscriberManager(props) {
+    var st = useState({ loading: true, items: [], error: "", busy: false });
+    var state = st[0], setState = st[1];
+    var inputSt = useState("");
+    var input = inputSt[0], setInput = inputSt[1];
+
+    function load() {
+      setState(function (prev) {
+        return Object.assign({}, prev, { loading: true, error: "" });
+      });
+      fetchJSON(API + "/subscriptions/" + props.subscriptionId + "/subscribers")
+        .then(function (d) {
+          setState({
+            loading: false,
+            items: (d && d.subscribers) || [],
+            error: "",
+            busy: false,
+          });
+        })
+        .catch(function (e) {
+          setState({
+            loading: false,
+            items: [],
+            error: (e && e.message) || "读取接收端失败",
+            busy: false,
+          });
+        });
+    }
+
+    useEffect(function () { load(); }, [props.subscriptionId]);
+
+    function say(kind, text) {
+      if (props.onMessage) props.onMessage(kind, text);
+    }
+
+    function onAdd() {
+      var umo = String(input || "").trim();
+      if (!umo) {
+        say("err", "先填写接收端 UMO（如 telegram:123456）或 Webhook 地址");
+        return;
+      }
+      var ok = window.confirm(
+        "绑定推送接收端：\n" + umo + "\n\n" +
+        "绑定后新文章会推送到这里；该订阅已有的文章会先标记为已发，不会补推历史。"
+      );
+      if (!ok) return;
+      setState(function (prev) { return Object.assign({}, prev, { busy: true }); });
+      postJSON(API + "/subscriptions/" + props.subscriptionId + "/subscribers", { umo: umo })
+        .then(function (d) {
+          setInput("");
+          load();
+          if (props.onChanged) props.onChanged(d);
+          say("ok", "已绑定接收端 " + umo +
+            (d && d.subscription_stopped
+              ? "；该订阅当前为「暂停抓取」，需要时点「抓取 · 关」恢复。"
+              : ""));
+        })
+        .catch(function (e) {
+          setState(function (prev) { return Object.assign({}, prev, { busy: false }); });
+          say("err", "绑定接收端失败：" + (e && e.message ? e.message : e));
+        });
+    }
+
+    function onRemove(item) {
+      var ok = window.confirm(
+        "移除接收端：\n" + item.umo + "\n\n" +
+        "移除最后一个接收端会自动暂停该订阅的抓取。"
+      );
+      if (!ok) return;
+      setState(function (prev) { return Object.assign({}, prev, { busy: true }); });
+      requestJSON(
+        "DELETE",
+        API + "/subscriptions/" + props.subscriptionId + "/subscribers/" + item.id
+      )
+        .then(function (d) {
+          load();
+          if (props.onChanged) props.onChanged(d);
+          say("ok", d && d.stopped
+            ? "已移除接收端；订阅已自动暂停抓取。"
+            : "已移除接收端 " + item.umo);
+        })
+        .catch(function (e) {
+          setState(function (prev) { return Object.assign({}, prev, { busy: false }); });
+          say("err", "移除接收端失败：" + (e && e.message ? e.message : e));
+        });
+    }
+
+    var body;
+    if (state.loading) {
+      body = el("span", { style: S.note }, "读取接收端…");
+    } else if (state.error) {
+      body = el("span", { style: S.note }, state.error);
+    } else if (!state.items.length) {
+      body = el("span", { style: S.note }, "还没有推送接收端（只看展板可以不绑定）。");
+    } else {
+      body = el("div", null, state.items.map(function (item) {
+        return el("div", {
+          key: item.id,
+          style: {
+            display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap",
+            padding: "6px 0", borderTop: "1px solid rgba(127,127,127,.16)",
+          },
+        },
+          el("span", { style: S.srcBadge }, item.adapter_type || "unknown"),
+          el("span", { style: { fontSize: 12, wordBreak: "break-all", flex: 1, minWidth: 160 } },
+            item.umo),
+          item.personal_config && item.personal_config.stop
+            ? el("span", { style: S.aiBadge }, "该接收端已停用")
+            : null,
+          el("button", {
+            style: S.dangerBtn, disabled: state.busy,
+            onClick: function () { onRemove(item); },
+          }, "移除")
+        );
+      }));
+    }
+
+    return el("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
+      el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+        el("span", { style: { fontSize: 12, fontWeight: 600 } }, "推送接收端"),
+        el("span", { style: S.note }, "只影响推送，不影响展板阅读"),
+        el("button", {
+          style: Object.assign({}, S.btn, { padding: "2px 9px", fontSize: 12 }),
+          onClick: load, disabled: state.busy,
+        }, "刷新")
+      ),
+      body,
+      el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+        el("input", {
+          style: Object.assign({}, S.input, { flex: 1, minWidth: 200 }),
+          value: input,
+          placeholder: "telegram:123456 或 https://example.com/webhook",
+          onChange: function (e) { setInput(e.target.value); },
+          onKeyDown: function (e) { if (e.key === "Enter") onAdd(); },
+        }),
+        el("button", {
+          style: S.btn, disabled: state.busy,
+          onClick: onAdd,
+        }, state.busy ? "处理中…" : "绑定接收端")
+      )
     );
   }
 
@@ -410,7 +588,7 @@
         props.result ? el("span", { style: S.badgeTrans },
           (props.result.cached ? "已缓存 · " : "已翻译 · ") + langLabel(props.result.target_language || props.lang)) : null
       ),
-      props.error ? el("div", { style: S.notice }, props.error) : null
+      props.error ? el("div", { style: S.errorNote }, props.error) : null
     );
   }
 
@@ -474,6 +652,8 @@
     var trErr = errState[0], setTrErr = errState[1];
     var origState = useState(false);
     var showOriginal = origState[0], setShowOriginal = origState[1];
+    var playState = useState(false);
+    var showPlayer = playState[0], setShowPlayer = playState[1];
 
     var notesCacheItem = (props.notesCache && props.notesCache[current.id]) || null;
     var noteTextState = useState(notesCacheItem ? (notesCacheItem.note_text || "") : "");
@@ -592,9 +772,7 @@
 
     var showingTr = !!(tr && !showOriginal);
     var title = showingTr && tr.translated_title ? tr.translated_title : (detail.title || "(无标题)");
-    var images = detailLoaded && detail.image_urls && detail.image_urls.length
-      ? detail.image_urls
-      : (current.image ? [current.image] : []);
+    // 不在正文前铺 image_urls：正文本身已含这些图，前置一份会重复展示。
     var content = "";
     if (showingTr) content = tr.translated_content || "";
     else if (detailLoaded) content = detail.content || "";
@@ -625,12 +803,47 @@
       ),
     ];
 
-    images.forEach(function (src, i) {
-      kids.push(el("img", {
-        key: "im" + i, src: src, alt: "", loading: "lazy",
-        style: { width: "100%", height: "auto", display: "block", borderRadius: 8, marginTop: 12 },
-      }));
-    });
+    // 视频站条目：用官方嵌入播放器，不直接播放 CDN 视频文件
+    var embed = (detail && detail.video_embed) || current.video_embed || "";
+    if (embed) {
+      kids.push(el("div", { key: "video", style: { marginTop: 12 } },
+        showPlayer
+          ? el("div", null,
+              el("div", {
+                style: {
+                  display: "flex", alignItems: "center", justifyContent: "space-between",
+                  gap: 8, marginBottom: 6,
+                },
+              },
+                el("span", { style: S.note }, "官方嵌入播放器"),
+                el("button", {
+                  style: S.btn,
+                  onClick: function () { setShowPlayer(false); },
+                }, "收起播放器")
+              ),
+              el("iframe", {
+                src: embed,
+                title: "视频播放",
+                allow: "autoplay; fullscreen; encrypted-media; picture-in-picture",
+                allowFullScreen: true,
+                referrerPolicy: "strict-origin-when-cross-origin",
+                style: {
+                  width: "100%", aspectRatio: "16 / 9", display: "block",
+                  border: "1px solid rgba(127,127,127,.35)", borderRadius: 8,
+                  background: "#000",
+                },
+              })
+            )
+          : el("div", null,
+              el("button", {
+                style: Object.assign({}, S.btn, { fontSize: 13 }),
+                onClick: function () { setShowPlayer(true); },
+              }, "▶ 在面板播放视频"),
+              el("div", { style: Object.assign({}, S.note, { marginTop: 4 }) },
+                "使用站方嵌入播放器；无法播放或受地区限制时，点下方「在浏览器打开原文」。")
+            )
+      ));
+    }
 
     if (detailLoaded) {
       if (content) {
@@ -719,20 +932,23 @@
     var view = viewState[0], setView = viewState[1];
     var layoutState = useState(readStored("airss.viewMode", "card"));
     var layout = layoutState[0], setLayout = layoutState[1];
+    var sortState = useState(readStored("airss.sort", "newest"));
+    var sort = sortState[0], setSort = sortState[1];
+    var scrollReadState = useState(readStored("airss.scrollRead", "1") !== "0");
+    var scrollRead = scrollReadState[0], setScrollRead = scrollReadState[1];
+    var autoReadState = useState(0);
+    var autoReadCount = autoReadState[0], setAutoReadCount = autoReadState[1];
     var transLangState = useState(readStored("airss.translateLang", "zh-CN"));
     var transLang = transLangState[0], setTransLang = transLangState[1];
 
-    /* ---- 批量选择 / 翻译缓存 / 注解缓存 ---- */
-    var selectedState = useState([]);
-    var selected = selectedState[0], setSelected = selectedState[1];
+    /* ---- 翻译缓存 / 注解缓存 ---- */
     var transCacheState = useState({});
     var transCache = transCacheState[0], setTransCache = transCacheState[1];
     var notesCacheState = useState({});
     var notesCache = notesCacheState[0], setNotesCache = notesCacheState[1];
-    var batchBusyState = useState(false);
-    var batchBusy = batchBusyState[0], setBatchBusy = batchBusyState[1];
-    var batchProgState = useState(null);
-    var batchProgress = batchProgState[0], setBatchProgress = batchProgState[1];
+    var copiedState = useState(null);
+    var copiedId = copiedState[0], setCopiedId = copiedState[1];
+    var copiedTimer = useState(function () { return { id: null }; })[0];
     var expandState = useState(null);
     var expandedId = expandState[0], setExpandedId = expandState[1];
     var expandBodyState = useState({});
@@ -750,6 +966,8 @@
     var items = itemsState[0], setItems = itemsState[1];
     var totalState = useState(0);
     var total = totalState[0], setTotal = totalState[1];
+    var hasMoreState = useState(true);
+    var hasMore = hasMoreState[0], setHasMore = hasMoreState[1];
     var offState = useState(0);
     var offset = offState[0], setOffset = offState[1];
     var loadState = useState(false);
@@ -782,8 +1000,8 @@
     var saveBusy = saveBusyState[0], setSaveBusy = saveBusyState[1];
     var subTransState = useState({ target_language: "zh-CN", auto_translate: false });
     var subTrans = subTransState[0], setSubTrans = subTransState[1];
-    var msgState = useState(null); // { kind: "ok"|"err", text: string }
-    var msg = msgState[0], setMsg = msgState[1];
+    // Hermes 自带的右上角 toast（useToast + components.Toast）
+    var toastApi = useToastHook();
 
     /* ---- 分组编辑状态 ---- */
     var groupEditState = useState(null);
@@ -794,12 +1012,15 @@
     var groupAdd = groupAddState[0], setGroupAdd = groupAddState[1];
     var groupNewState = useState("");
     var groupNew = groupNewState[0], setGroupNew = groupNewState[1];
+    var groupSetState = useState(null); // 组件设置区展开的分组 id
+    var groupSetId = groupSetState[0], setGroupSetId = groupSetState[1];
 
     // 给观察器用的可变引用盒（避免闭包抓到旧 state）
     var refBox = useState(function () { return { current: { scrollRead: {} } }; })[0];
     refBox.current.items = items;
     refBox.current.view = view;
     refBox.current.total = total;
+    refBox.current.hasMore = hasMore;
     refBox.current.loading = loading;
     if (!refBox.current.scrollRead) refBox.current.scrollRead = {};
 
@@ -811,14 +1032,13 @@
             setCounts(d.counts || { total: 0, unread: 0, starred: 0, filtered: 0 });
             setGroups(d.groups || []);
             setSubs(d.subscriptions || []);
-            setMsg(function (m) { return m && m.kind === "err" ? null : m; });
           } else if (d.error) {
-            setMsg({ kind: "err", text: d.error });
+            configMessage(d.error);
           }
         })
         .catch(function (e) {
           setAvailable(false);
-          setMsg({ kind: "err", text: "读取订阅配置失败：" + (e && e.message ? e.message : e) });
+          configMessage("读取订阅配置失败：" + (e && e.message ? e.message : e));
         });
     }
 
@@ -851,30 +1071,48 @@
       setLoadErr("");
       var params = [
         "view=" + encodeURIComponent(view),
+        "sort=" + encodeURIComponent(sort),
         "limit=" + PAGE_SIZE,
-        "offset=" + useOff,
       ];
       if (groupId !== null && groupId !== undefined) params.push("group_id=" + groupId);
       if (subId !== null && subId !== undefined) params.push("subscription_id=" + subId);
       if (query) params.push("q=" + encodeURIComponent(query));
+      // 翻页优先用 (fetched_at, id) 游标：边读边标已读时未读集合会缩小，
+      // OFFSET 会跳条；拿不到游标（首屏或 fetched_at 为空）才退回 offset。
+      if (!reset && useOff > 0) {
+        var loaded = refBox.current.items || [];
+        var last = loaded[loaded.length - 1];
+        if (last && last.fetched_at) {
+          params.push("cursor_fetched_at=" + encodeURIComponent(last.fetched_at));
+          params.push("cursor_id=" + last.id);
+        } else {
+          params.push("offset=" + useOff);
+        }
+      } else {
+        params.push("offset=" + useOff);
+      }
       return fetchJSON(API + "/board/items?" + params.join("&"))
         .then(function (d) {
           setAvailable(!!d.available);
           var list = d.items || [];
           setTotal(d.total || 0);
+          setHasMore(list.length >= PAGE_SIZE);
           setOffset(useOff + list.length);
           if (reset) {
             setItems(list);
-            setSelected([]);
           } else {
-            setItems(function (prev) { return prev.concat(list); });
+            setItems(function (prev) {
+              var seen = {};
+              prev.forEach(function (it) { seen[it.id] = true; });
+              return prev.concat(list.filter(function (it) { return !seen[it.id]; }));
+            });
           }
         })
         .catch(function (e) {
           setLoadErr("加载失败：" + (e && e.message ? e.message : e));
         })
         .then(function () { setLoading(false); });
-    }, [view, groupId, subId, query]);
+    }, [view, groupId, subId, query, sort]);
 
     useEffect(function () { loadMeta(); }, []);
     useEffect(function () { if (tab === "board") loadItems(true); }, [loadItems, tab]);
@@ -888,118 +1126,201 @@
       var obs = new IntersectionObserver(function (entries) {
         if (!entries[0].isIntersecting) return;
         var c = refBox.current;
-        if (!c.loading && c.items && c.items.length < (c.total || 0)) {
+        if (!c.loading && c.hasMore) {
           loadItems(false, c.items.length);
         }
       }, { rootMargin: "600px" });
       obs.observe(node);
       return function () { obs.disconnect(); };
-    }, [tab, items.length, total, loadItems]);
+    }, [tab, items.length, total, hasMore, loadItems]);
 
-    /* ---- 滚到底自动已读：哨兵持续在视口里停满 dwell 后，
-       只标当下真正在视口内的未读卡片；图片加载把哨兵顶出视口会自动取消，
-       回来重新计时（与 Muse RSS 展板的修法一致）。 ---- */
+    /* ---- 自动已读（可开关）：监听滚动容器，而不是 IntersectionObserver。
+       卡片滚出视口顶部时标已读；滚到列表末尾停留时只标此刻仍在屏幕内的。
+       队列与去重集合放在 refBox 里，列表翻页/重渲染时不会丢待提交的条目。 ---- */
     useEffect(function () {
-      if (tab !== "board" || view !== "unread") return;
-      var node = document.getElementById("airss-sentinel");
-      if (!node || typeof IntersectionObserver === "undefined") return;
-      var timer = null;
-      function fire() {
-        timer = null;
-        var cards = document.querySelectorAll("[data-airss-card]");
-        var ids = [];
-        var vh = window.innerHeight || document.documentElement.clientHeight;
-        cards.forEach(function (card) {
-          var r = card.getBoundingClientRect();
-          if (r.bottom > 0 && r.top < vh) {
-            var id = Number(card.getAttribute("data-airss-card"));
-            if (id) ids.push(id);
-          }
-        });
-        var unreadIds = ids.filter(function (id) {
-          var it = (refBox.current.items || []).filter(function (x) { return x.id === id; })[0];
-          return it && !it.read;
-        });
-        if (!unreadIds.length) return;
-        postJSON(API + "/board/read-many", { ids: unreadIds })
-          .then(function () {
-            setItems(function (prev) {
-              return prev.map(function (it) {
-                return unreadIds.indexOf(it.id) >= 0
-                  ? Object.assign({}, it, { read: true }) : it;
-              });
-            });
-            setCounts(function (c) {
-              return Object.assign({}, c, { unread: Math.max(0, c.unread - unreadIds.length) });
-            });
-          })
-          .catch(function () {});
+      if (tab !== "board" || !scrollRead) return;
+      if (view !== "unread" && view !== "all") return;
+      var box = refBox.current;
+      if (!box.scrollRead) box.scrollRead = {};
+      if (!box.auto) {
+        box.auto = { pending: {}, timer: null, dwell: null, lastTop: null, lastRun: 0 };
       }
-      var obs = new IntersectionObserver(function (entries) {
-        if (entries[0].isIntersecting) {
-          if (!timer) timer = setTimeout(fire, BOTTOM_DWELL_MS);
-        } else if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      });
-      obs.observe(node);
-      return function () { obs.disconnect(); if (timer) clearTimeout(timer); };
-    }, [tab, view, items.length]);
+      var ar = box.auto;
+      var page = document.getElementById("airss-page");
 
-    /* ---- 滚动标记已读：文章完全滚过视口顶部后批量标已读 ----
-       与「停在底部」逻辑互补：用户一路向下滚，读过的文章离开屏幕上方时
-       自动调用 /articles/batch-mark-read；同一篇只触发一次。 ---- */
-    useEffect(function () {
-      if (tab !== "board" || typeof IntersectionObserver === "undefined") return;
-      var cards = document.querySelectorAll("[data-airss-card]");
-      if (!cards.length) return;
-      var pending = {};
-      var timer = null;
+      function findItem(id) {
+        var list = box.items || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === id) return list[i];
+        }
+        return null;
+      }
+
+      function queue(id) {
+        if (!id || box.scrollRead[id]) return;
+        var item = findItem(id);
+        if (!item || item.read) return;
+        box.scrollRead[id] = true;
+        ar.pending[id] = true;
+        if (!ar.timer) ar.timer = setTimeout(flush, 400);
+      }
 
       function flush() {
-        timer = null;
-        var ids = Object.keys(pending).map(Number);
-        pending = {};
+        ar.timer = null;
+        var ids = Object.keys(ar.pending).map(Number);
+        ar.pending = {};
         if (!ids.length) return;
         postJSON(API + "/articles/batch-mark-read", { article_ids: ids, read: true })
           .then(function () {
             applyReadLocal(ids, true);
-            // 用后端计数校正本地乐观更新（可能和底部自动已读重叠）
+            setAutoReadCount(function (n) { return n + ids.length; });
+            // 用后端计数校正本地乐观更新
             loadMeta();
           })
-          .catch(function () {
-            // 失败时允许下次滚动重试
-            ids.forEach(function (id) { delete refBox.current.scrollRead[id]; });
+          .catch(function (e) {
+            // 失败时放回队列，下一次滚动重试；只提示一次，避免刷屏
+            ids.forEach(function (id) { delete box.scrollRead[id]; });
+            if (!box.autoErrorShown) {
+              box.autoErrorShown = true;
+              configMessage("自动标记已读失败：" + (e && e.message ? e.message : e));
+            }
           });
       }
 
-      var obs = new IntersectionObserver(function (entries) {
-        for (var i = 0; i < entries.length; i++) {
-          var en = entries[i];
-          if (en.isIntersecting) continue;
-          var rect = en.boundingClientRect;
-          if (!rect || rect.bottom > 0) continue;
-          var id = Number(en.target.getAttribute("data-airss-card"));
-          if (!id || refBox.current.scrollRead[id]) continue;
-          var it = null;
-          var list = refBox.current.items || [];
-          for (var j = 0; j < list.length; j++) {
-            if (list[j].id === id) { it = list[j]; break; }
+      function inView(card) {
+        var r = card.getBoundingClientRect();
+        var vh = window.innerHeight || document.documentElement.clientHeight;
+        return r.bottom > 0 && r.top < vh;
+      }
+
+      function queueAbove() {
+        ar.raf = null;
+        var cards = document.querySelectorAll("[data-airss-card]");
+        for (var i = 0; i < cards.length; i++) {
+          var r = cards[i].getBoundingClientRect();
+          if (r.bottom <= 0) queue(Number(cards[i].getAttribute("data-airss-card")));
+        }
+      }
+
+      function queueVisible() {
+        var cards = document.querySelectorAll("[data-airss-card]");
+        for (var i = 0; i < cards.length; i++) {
+          if (inView(cards[i])) queue(Number(cards[i].getAttribute("data-airss-card")));
+        }
+      }
+
+      function onScroll(e) {
+        var target = e.target;
+        // 只认「包住展板的外层滚动容器」或窗口；忽略文章弹层等页内滚动
+        if (target !== document && target !== document.scrollingElement) {
+          if (!page || target === page || !target.contains || !target.contains(page)) return;
+        }
+        var el = target === document
+          ? (document.scrollingElement || document.documentElement)
+          : target;
+        var top = el && typeof el.scrollTop === "number"
+          ? el.scrollTop
+          : (window.scrollY || 0);
+        var first = ar.lastTop === null;
+        var down = !first && top > ar.lastTop + 1;
+        ar.lastTop = top;
+        if (first) return;
+
+        if (down) {
+          // 直接算，不用 rAF：后台标签或某些容器里 rAF 可能被推迟。
+          // 60ms 节流足够跟手，也避免每帧遍历大量卡片。
+          var now = Date.now();
+          if (!ar.lastRun || now - ar.lastRun > 60) {
+            ar.lastRun = now;
+            queueAbove();
           }
-          refBox.current.scrollRead[id] = true;
-          if (it && !it.read) pending[id] = true;
         }
-        if (Object.keys(pending).length && !timer) {
-          timer = setTimeout(flush, 500);
+
+        // 停在列表末尾：持续停留后只标此刻仍在屏幕内的未读
+        var clientH = el && el.clientHeight ? el.clientHeight : (window.innerHeight || 0);
+        var scrollH = el && el.scrollHeight ? el.scrollHeight : (document.body.scrollHeight || 0);
+        var atBottom = top + clientH >= scrollH - 8;
+        if (atBottom) {
+          if (!ar.dwell) {
+            ar.dwell = setTimeout(function () {
+              ar.dwell = null;
+              queueVisible();
+            }, BOTTOM_DWELL_MS);
+          }
+        } else if (ar.dwell) {
+          clearTimeout(ar.dwell);
+          ar.dwell = null;
         }
-      }, { threshold: 0 });
-      Array.prototype.forEach.call(cards, function (card) { obs.observe(card); });
+      }
+
+      document.addEventListener("scroll", onScroll, true);
       return function () {
-        obs.disconnect();
-        if (timer) clearTimeout(timer);
+        document.removeEventListener("scroll", onScroll, true);
+        if (ar.dwell) { clearTimeout(ar.dwell); ar.dwell = null; }
+        ar.lastTop = null;
+        // 不清理 ar.timer / ar.pending：已入队的请求继续提交
       };
-    }, [tab, items.length, layout, view, groupId, subId, query]);
+    }, [tab, view, scrollRead]);
+
+    /* ---- 封面兜底：RSS 没给图的条目，按需解析并缓存封面与播放器。
+       后端用 cover_pending 标记待解析条目；优先处理视口附近的卡片，
+       最多三个并发。 ---- */
+    useEffect(function () {
+      if (tab !== "board") return;
+      var box = refBox.current;
+      if (!box.coverTried) box.coverTried = {};
+      if (!box.coverBusy) box.coverBusy = 0;
+      var stopped = false;
+
+      function requestCover(id) {
+        if (box.coverBusy >= 3) {
+          delete box.coverTried[id];
+          return;
+        }
+        box.coverTried[id] = true;
+        box.coverBusy += 1;
+        postJSON(API + "/board/items/" + id + "/cover", {})
+          .then(function (d) {
+            if (!d) return;
+            var patch = { cover_pending: false };
+            if (d.image_url) patch.image = d.image_url;
+            if (d.video_embed) patch.video_embed = d.video_embed;
+            patchItem(id, patch);
+          })
+          .catch(function () {})
+          .then(function () { box.coverBusy -= 1; });
+      }
+
+      function scan() {
+        if (stopped) return;
+        var cards = document.querySelectorAll("[data-airss-card]");
+        var vh = window.innerHeight || document.documentElement.clientHeight;
+        var margin = Math.max(400, vh * 1.5);
+        var picks = [];
+        for (var i = 0; i < cards.length && picks.length < 6; i++) {
+          var r = cards[i].getBoundingClientRect();
+          if (r.bottom < -margin || r.top > vh + margin) continue;
+          var id = Number(cards[i].getAttribute("data-airss-card"));
+          if (!id || box.coverTried[id]) continue;
+          var item = null;
+          var list = box.items || [];
+          for (var j = 0; j < list.length; j++) {
+            if (list[j].id === id) { item = list[j]; break; }
+          }
+          if (!item || !item.cover_pending || item.image) continue;
+          picks.push(id);
+        }
+        picks.forEach(requestCover);
+      }
+
+      var timer = setInterval(scan, 1200);
+      var kick = setTimeout(scan, 300);
+      return function () {
+        stopped = true;
+        clearInterval(timer);
+        clearTimeout(kick);
+      };
+    }, [tab, items.length, view, groupId, subId, query]);
 
     /* ---- 快捷键 J/K 切换上下篇（T/N 在阅读弹层内处理） ---- */
     useEffect(function () {
@@ -1050,20 +1371,32 @@
         .catch(function () {});
     }
 
-    function onShare(item, ev) {
+    function onCopyLink(item, ev) {
       if (ev) ev.stopPropagation();
-      if (item.link) copyText(item.link).catch(function () {});
+      if (!item.link) return;
+      copyText(item.link)
+        .then(function () {
+          setCopiedId(item.id);
+          if (copiedTimer.id) clearTimeout(copiedTimer.id);
+          copiedTimer.id = setTimeout(function () {
+            setCopiedId(null);
+            copiedTimer.id = null;
+          }, 1600);
+          okMessage("已复制链接");
+        })
+        .catch(function () {
+          // 浏览器不允许自动复制时，把链接弹出让人手动复制
+          try {
+            window.prompt("复制链接（Ctrl/Cmd+C）", item.link);
+          } catch (e) {}
+          configMessage("浏览器不允许自动复制，已弹出链接供手动复制。");
+        });
     }
 
     function markReadLocal(item) {
       if (item.read) return;
       postJSON(API + "/board/items/" + item.id + "/read", {})
-        .then(function () {
-          patchItem(item.id, { read: true });
-          setCounts(function (c) {
-            return Object.assign({}, c, { unread: Math.max(0, c.unread - 1) });
-          });
-        })
+        .then(function () { applyReadLocal([item.id], true); })
         .catch(function () {});
     }
 
@@ -1078,40 +1411,74 @@
 
     function closeOverlay() { setCurrent(null); setDetail(null); }
 
+    function currentSubName() {
+      for (var i = 0; i < subs.length; i++) {
+        if (subs[i].id === subId) return subs[i].name || ("订阅 " + subId);
+      }
+      return "订阅 " + subId;
+    }
+
     function onReadAll() {
-      var body = {};
+      var scope = [];
+      if (groupId !== null && groupId !== undefined) {
+        scope.push("分组「" + subGroupName(groups, groupId) + "」");
+      }
+      if (subId !== null && subId !== undefined) {
+        scope.push("订阅「" + currentSubName() + "」");
+      }
+      if (query) scope.push("搜索「" + query + "」");
+      if (view !== "all") {
+        var viewLabel = { unread: "未读", starred: "收藏", filtered: "已过滤" };
+        scope.push(viewLabel[view] || view);
+      }
+      var text = "把" +
+        (scope.length ? "当前筛选（" + scope.join("、") + "）" : "全部订阅源") +
+        "下的文章标为已读？\n包含还没加载到屏幕的条目；展板隐藏的订阅不在范围内。";
+      if (!window.confirm(text)) return;
+      var body = { view: view };
       if (subId !== null && subId !== undefined) body.subscription_id = subId;
       if (groupId !== null && groupId !== undefined) body.group_id = groupId;
+      if (query) body.q = query;
       postJSON(API + "/board/read-all", body)
-        .then(function () {
+        .then(function (d) {
+          okMessage("已标为已读 " + ((d && d.marked) || 0) + " 篇");
           loadMeta();
           if (view === "unread") loadItems(true);
           else setItems(function (prev) {
             return prev.map(function (it) { return Object.assign({}, it, { read: true }); });
           });
         })
-        .catch(function () {});
+        .catch(function (e) {
+          configMessage("标记已读失败：" + (e && e.message ? e.message : e));
+        });
     }
 
     function onRefresh() { loadMeta(); loadItems(true); }
 
-    /* ---- 批量选择与批量操作 ---- */
-    function toggleSelect(id, ev) {
-      if (ev) ev.stopPropagation();
-      setSelected(function (prev) {
-        var idx = prev.indexOf(id);
-        if (idx >= 0) {
-          var next = prev.slice();
-          next.splice(idx, 1);
-          return next;
-        }
-        return prev.concat([id]);
-      });
+    /* 展板可能滚在某个祖先容器里，也可能滚在窗口上：两层都归零。 */
+    function scrollBoardToTop() {
+      var node = document.getElementById("airss-page");
+      var parent = node;
+      while (parent) {
+        if (parent.scrollTop > 0) parent.scrollTop = 0;
+        parent = parent.parentElement;
+      }
+      if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+      window.scrollTo(0, 0);
     }
 
-    function clearSelection() { setSelected([]); }
+    /* 再点顶部「展板」（已在该页时）：回到顶部，并按当前筛选重拉首屏。
+       未读视图会因此过滤掉本次浏览中已标已读的条目；其他页签照常切换。 */
+    function onBoardTabClick(name) {
+      if (name !== "board" || tab !== "board") {
+        setTab(name);
+        return;
+      }
+      scrollBoardToTop();
+      onRefresh();
+    }
 
-    /* 列表视图内联展开：按需拉完整正文，不打开弹层 */
+    /* ---- 列表视图内联展开：按需拉完整正文，不打开弹层 ---- */
     function toggleExpand(item, ev) {
       if (ev) ev.stopPropagation();
       if (expandedId === item.id) {
@@ -1159,20 +1526,21 @@
       });
     }
 
-    function batchSetRead(read) {
-      var ids = selected.slice();
-      if (!ids.length) return;
-      setMsg(null);
-      postJSON(API + "/articles/batch-mark-read", { article_ids: ids, read: read })
-        .then(function (d) {
-          applyReadLocal(ids, read);
-          clearSelection();
-          okMessage((read ? "已标记已读 " : "已标记未读 ") +
-            (d && d.count != null ? d.count : ids.length) + " 篇");
+    function onMarkUnread(item, ev) {
+      if (ev) ev.stopPropagation();
+      if (item.delivered) {
+        configMessage("这篇文章已经推送过，展板按已读显示；推送状态不在面板修改范围内。");
+        return;
+      }
+      postJSON(API + "/articles/batch-mark-read", { article_ids: [item.id], read: false })
+        .then(function () {
+          if (refBox.current.scrollRead) delete refBox.current.scrollRead[item.id];
+          if (refBox.current.auto) delete refBox.current.auto.pending[item.id];
+          applyReadLocal([item.id], false);
           loadMeta();
         })
         .catch(function (e) {
-          configMessage("批量操作失败：" + (e && e.message ? e.message : e));
+          configMessage("标记未读失败：" + (e && e.message ? e.message : e));
         });
     }
 
@@ -1190,45 +1558,6 @@
         next[id] = payload;
         return next;
       });
-    }
-
-    function batchTranslate(lang) {
-      var ids = selected.slice();
-      if (!ids.length) return;
-      setMsg(null);
-      setBatchBusy(true);
-      setBatchProgress({ done: 0, total: ids.length });
-      var done = 0;
-      var failed = 0;
-      function step(i) {
-        if (i >= ids.length) {
-          setBatchBusy(false);
-          setBatchProgress(null);
-          var text = "批量翻译完成：成功 " + (ids.length - failed) + " 篇" +
-            (failed ? "，失败 " + failed + " 篇" : "");
-          if (failed) configMessage(text); else okMessage(text);
-          clearSelection();
-          return;
-        }
-        postJSON(API + "/articles/" + ids[i] + "/translate", {
-          target_language: lang,
-        })
-          .then(function (d) {
-            cacheTranslation(ids[i], {
-              target_language: d.target_language || lang,
-              translated_title: d.translated_title || "",
-              translated_content: d.translated_content || "",
-              cached: !!d.cached,
-            });
-          })
-          .catch(function () { failed += 1; })
-          .then(function () {
-            done += 1;
-            setBatchProgress({ done: done, total: ids.length });
-            step(i + 1);
-          });
-      }
-      step(0);
     }
 
     /* ---- 上/下篇导航（J/K） ---- */
@@ -1281,13 +1610,12 @@
       patchSub(sub.id, sub);
     }
 
-    function configMessage(text) { setMsg({ kind: "err", text: text }); }
-    function okMessage(text) { setMsg({ kind: "ok", text: text }); }
+    function configMessage(text) { toastApi.showToast(text, "error"); }
+    function okMessage(text) { toastApi.showToast(text, "success"); }
 
     function onToggleSummary(sub, ev) {
       if (ev) ev.stopPropagation();
       var next = !sub.ai_summary_enabled;
-      setMsg(null);
       postJSON(API + "/board/subscriptions/" + sub.id + "/summary", { enabled: next })
         .then(function () {
           patchSub(sub.id, { ai_summary_enabled: next });
@@ -1300,7 +1628,6 @@
     function onToggleStop(sub, ev) {
       if (ev) ev.stopPropagation();
       var next = !sub.stop;
-      setMsg(null);
       postJSON(API + "/board/subscriptions/" + sub.id + "/stop", { stopped: next })
         .then(function () {
           patchSub(sub.id, { stop: next });
@@ -1310,25 +1637,33 @@
         .catch(function (e) { configMessage("保存抓取开关失败：" + e.message); });
     }
 
-    function onToggleField(sub, key, ev) {
+    function patchGroup(id, patch) {
+      setGroups(function (prev) {
+        return prev.map(function (g) {
+          return g.id === id ? Object.assign({}, g, patch) : g;
+        });
+      });
+    }
+
+    /* 分组是否出现在「全部分组」聚合视图：纯展板设置，不影响抓取/推送。 */
+    function onToggleGroupInAll(g, ev) {
       if (ev) ev.stopPropagation();
-      var next = !sub[key];
-      var body = {};
-      body[key] = next;
-      setMsg(null);
-      requestJSON("PATCH", API + "/board/subscriptions/" + sub.id, body)
-        .then(function (d) {
-          applySub(d.subscription);
-          okMessage("已更新「" + (sub.name || "订阅") + "」的 " + key);
-          refreshConfig();
+      var next = g.in_all === false;
+      requestJSON("PUT", API + "/board/groups/" + g.id + "/panel", { in_all: next })
+        .then(function () {
+          patchGroup(g.id, { in_all: next });
+          okMessage(next
+            ? "「" + g.name + "」会出现在「全部分组」视图"
+            : "「" + g.name + "」改为只在选中该分组时显示");
+          loadMeta();
+          loadItems(true);
         })
-        .catch(function (e) { configMessage("保存设置失败：" + e.message); });
+        .catch(function (e) { configMessage("保存分组设置失败：" + e.message); });
     }
 
     function onToggleVisibility(sub, ev) {
       if (ev) ev.stopPropagation();
       var next = sub.visible_in_panel === false;
-      setMsg(null);
       requestJSON("PUT", API + "/subscriptions/" + sub.id + "/visibility", {
         visible_in_panel: next,
       })
@@ -1346,7 +1681,6 @@
       setEditId(sub.id);
       setDraft(draftFromSub(sub));
       setAdding(false);
-      setMsg(null);
       setSubTrans({ target_language: "zh-CN", auto_translate: false });
       fetchJSON(API + "/subscriptions/" + sub.id + "/translate-config")
         .then(function (cfg) {
@@ -1403,7 +1737,6 @@
         return;
       }
       setSaveBusy(true);
-      setMsg(null);
       requestJSON("PATCH", API + "/board/subscriptions/" + editId, payload)
         .then(function (d) {
           applySub(d.subscription);
@@ -1427,7 +1760,6 @@
         "会同时删除该订阅的文章、接收端与展板已读/收藏记录，且无法恢复。"
       );
       if (!ok) return;
-      setMsg(null);
       requestJSON("DELETE", API + "/board/subscriptions/" + sub.id)
         .then(function (d) {
           okMessage("已删除「" + (sub.name || sub.url) + "」，清理 " + (d.deleted_articles || 0) + " 篇文章");
@@ -1445,7 +1777,6 @@
       setEditId(null);
       setDraft(null);
       setSubTrans({ target_language: "zh-CN", auto_translate: false });
-      setMsg(null);
     }
 
     function saveNewSub() {
@@ -1455,7 +1786,6 @@
         return;
       }
       setSaveBusy(true);
-      setMsg(null);
       postJSON(API + "/board/subscriptions", payload)
         .then(function (d) {
           okMessage("已添加订阅「" + payload.name + "」");
@@ -1475,12 +1805,14 @@
         .then(function () { setSaveBusy(false); });
     }
 
-    function switchBtn(on, label, onClick) {
-      return el("button", {
-        style: Object.assign({}, S.switchBtn, on ? S.switchOn : null),
-        onClick: onClick,
-      }, label + (on ? " · 开" : " · 关"));
-    }
+  function switchBtn(on, label, onClick) {
+    return el("button", {
+      style: Object.assign({}, S.switchBtn, {
+        borderColor: on ? "rgba(60,160,80,.7)" : "rgba(127,127,127,.45)",
+      }, on ? S.switchOn : null),
+      onClick: onClick,
+    }, label + (on ? " · 开" : " · 关"));
+  }
 
     /* ---- 条目渲染 ---- */
     function actionButtons(item) {
@@ -1497,10 +1829,15 @@
           style: Object.assign({}, S.fbBtn, item.starred ? S.fbOn : null),
           onClick: function (e) { onStar(item, e); },
         }, item.starred ? "★ 已收藏" : "☆ 收藏"),
+        item.read && !item.delivered ? el("button", {
+          style: S.fbBtn,
+          onClick: function (e) { onMarkUnread(item, e); },
+        }, "标为未读") : null,
         item.link ? el("button", {
           style: S.fbBtn,
-          onClick: function (e) { onShare(item, e); },
-        }, "分享") : null
+          title: "复制文章链接",
+          onClick: function (e) { onCopyLink(item, e); },
+        }, copiedId === item.id ? "✓ 已复制" : "复制链接") : null
       );
     }
 
@@ -1510,6 +1847,9 @@
       return [
         el("span", { key: "s" }, item.subscription_name || ""),
         el("span", { key: "t" }, fmtTime(item)),
+        item.delivered
+          ? el("span", { key: "d", style: S.badgeSoft }, "已推送")
+          : null,
         item.ai_filter_result === 0
           ? el("span", { key: "ai", style: S.aiBadge }, "AI 已过滤")
           : null,
@@ -1520,22 +1860,16 @@
       ];
     }
 
-    function isSelected(id) { return selected.indexOf(id) >= 0; }
-
-    function selectBox(item) {
-      return el("input", {
-        type: "checkbox",
-        style: S.check,
-        checked: isSelected(item.id),
-        "aria-label": "选择文章",
-        onClick: function (e) { e.stopPropagation(); },
-        onChange: function (e) { toggleSelect(item.id, e); },
+    function unreadDot(item) {
+      return el("span", {
+        style: item.read ? Object.assign({}, S.dot, S.dotRead) : S.dot,
+        title: item.read ? "已读" : "未读",
+        "aria-label": item.read ? "已读" : "未读",
       });
     }
 
     function cardStyle(item, base) {
-      return Object.assign({}, base, isSelected(item.id) ? S.selectedCard : null,
-        item.read ? { opacity: 0.55 } : null);
+      return Object.assign({}, base, item.read ? { opacity: 0.6 } : null);
     }
 
     function renderCard(item) {
@@ -1547,12 +1881,12 @@
         }));
       }
       children.push(el("div", {
-        key: "b", style: Object.assign({}, S.cardBody, item.read ? { opacity: 0.7 } : null),
+        key: "b", style: S.cardBody,
       }, [
         el("div", {
           key: "h",
           style: { display: "flex", gap: 8, alignItems: "flex-start" },
-        }, selectBox(item), el("div", { style: S.cardTitle }, item.title || "(无标题)")),
+        }, unreadDot(item), el("div", { style: S.cardTitle }, item.title || "(无标题)")),
         el("div", { key: "m", style: S.metaLine }, metaBits(item)),
         el("div", { key: "f" }, actionButtons(item)),
       ]));
@@ -1570,13 +1904,14 @@
         "data-airss-card": item.id,
         onClick: function () { openItem(item); },
       },
-        selectBox(item),
         item.image ? el("img", {
           src: item.image, loading: "lazy", alt: "",
           style: { width: 84, height: 84, objectFit: "cover", borderRadius: 8, flexShrink: 0 },
         }) : null,
         el("div", { style: { flex: 1, display: "flex", flexDirection: "column", gap: 6, minWidth: 0 } },
-          el("div", { style: S.cardTitle }, item.title || "(无标题)"),
+          el("div", { style: { display: "flex", gap: 8, alignItems: "flex-start" } },
+            unreadDot(item),
+            el("div", { style: S.cardTitle }, item.title || "(无标题)")),
           el("div", { style: S.metaLine }, metaBits(item)),
           el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
             actionButtons(item),
@@ -1634,7 +1969,7 @@
           },
         },
           el("div", { style: { display: "flex", gap: 8, alignItems: "flex-start" } },
-            selectBox(item),
+            unreadDot(item),
             el("div", { style: S.cardTitle }, item.title || "(无标题)")),
           el("div", { style: S.metaLine }, metaBits(item)),
           actionButtons(item)
@@ -1692,23 +2027,48 @@
       var groupChips = [el("button", {
         key: "all",
         style: Object.assign({}, S.chip, groupId === null ? S.chipOn : null),
+        title: "聚合视图：不含被设为「不在全部分组」的分组",
         onClick: function () { setGroupId(null); setSubId(null); },
       }, "全部分组")].concat(groups.map(function (g) {
         return el("button", {
           key: g.id,
           style: Object.assign({}, S.chip, groupId === g.id ? S.chipOn : null),
+          title: g.in_all === false
+            ? "该分组不在「全部分组」中显示，点此单独查看"
+            : "",
           onClick: function () { setGroupId(g.id); setSubId(null); },
         }, g.name + (g.unread ? " · " + g.unread : ""));
       }));
 
-      var subOptions = [el("option", { key: "all", value: "" }, "全部订阅源")].concat(
-        subs.filter(function (s) {
-          if (groupId !== null && s.group_id !== groupId) return false;
-          // 隐藏的订阅不出现在选择器里，除非当前正选中它
-          return s.visible_in_panel !== false || subId === s.id;
-        })
-          .map(function (s) { return el("option", { key: s.id, value: String(s.id) }, s.name); })
-      );
+      // 订阅源下拉按分组归类，和「订阅源」页的分组展示保持一致
+      var groupById = {};
+      groups.forEach(function (g) { groupById[g.id] = g; });
+      var visibleSubs = subs.filter(function (s) {
+        if (groupId !== null && s.group_id !== groupId) return false;
+        // 聚合视图里不列出「不在全部分组」的订阅；正在选中的那个例外
+        var g = groupById[s.group_id];
+        if (groupId === null && g && g.in_all === false && subId !== s.id) return false;
+        // 隐藏的订阅不出现在选择器里，除非当前正选中它
+        return s.visible_in_panel !== false || subId === s.id;
+      });
+      var groupedSubOptions = [el("option", { key: "all", value: "" }, "全部订阅源")];
+      var seenGroup = {};
+      groups.forEach(function (g) {
+        var members = visibleSubs.filter(function (s) { return s.group_id === g.id; });
+        if (!members.length) return;
+        seenGroup[g.id] = true;
+        groupedSubOptions.push(el("optgroup", { key: "g" + g.id, label: g.name },
+          members.map(function (s) {
+            return el("option", { key: s.id, value: String(s.id) }, s.name);
+          })));
+      });
+      var orphans = visibleSubs.filter(function (s) { return !seenGroup[s.group_id]; });
+      if (orphans.length) {
+        groupedSubOptions.push(el("optgroup", { key: "g-orphan", label: "其他分组" },
+          orphans.map(function (s) {
+            return el("option", { key: s.id, value: String(s.id) }, s.name);
+          })));
+      }
 
       var toolbar = el("div", null,
         el("div", { style: S.toolbar }, viewToggle, el("span", { style: { width: 6 } }), groupChips),
@@ -1716,8 +2076,8 @@
           el("select", {
             value: subId === null ? "" : String(subId),
             onChange: function (e) { setSubId(e.target.value === "" ? null : Number(e.target.value)); },
-            style: { padding: "5px 8px", borderRadius: 8, fontSize: 13, maxWidth: 220 },
-          }, subOptions),
+            style: { padding: "5px 8px", borderRadius: 8, fontSize: 13, maxWidth: 240 },
+          }, groupedSubOptions),
           el("input", {
             value: qInput, placeholder: "搜索标题/作者，回车确认",
             onChange: function (e) { setQInput(e.target.value); },
@@ -1725,6 +2085,18 @@
             style: Object.assign({}, S.input, { width: 190 }),
           }),
           el("button", { style: S.btn, onClick: function () { setQuery(qInput); } }, "搜索"),
+          el("select", {
+            value: sort,
+            onChange: function (e) {
+              setSort(e.target.value);
+              writeStored("airss.sort", e.target.value);
+            },
+            style: S.smallSelect,
+            title: "排序方式",
+          },
+            el("option", { key: "newest", value: "newest" }, "最新优先"),
+            el("option", { key: "oldest", value: "oldest" }, "最早优先")
+          ),
           el(ViewToggle, {
             value: layout,
             onChange: function (v) {
@@ -1733,37 +2105,18 @@
             },
           }),
           el("button", {
-            style: S.btn,
+            style: Object.assign({}, S.btn, scrollRead ? S.chipOn : null),
             onClick: function () {
-              if (selected.length === items.length) clearSelection();
-              else setSelected(items.map(function (it) { return it.id; }));
+              var next = !scrollRead;
+              setScrollRead(next);
+              writeStored("airss.scrollRead", next ? "1" : "0");
             },
-          }, selected.length === items.length && items.length ? "取消全选" : "全选本页"),
-          el("button", { style: S.btn, onClick: onReadAll }, "全部标已读"),
+            title: "阅读时自动把滚出屏幕顶部的文章标为已读",
+          }, scrollRead ? "滚动已读 · 开" : "滚动已读 · 关"),
+          el("button", { style: S.btn, onClick: onReadAll }, "标记当前筛选为已读"),
           el("button", { style: S.btn, onClick: onRefresh }, "刷新")
         )
       );
-
-      var batchBar = selected.length
-        ? el("div", { style: S.batchBar },
-            el("span", { style: { fontWeight: 600, fontSize: 13 } },
-              "已选 " + selected.length + " 篇"),
-            el(BatchActionsMenu, {
-              count: selected.length,
-              lang: transLang,
-              onLangChange: function (v) {
-                setTransLang(v);
-                writeStored("airss.translateLang", v);
-              },
-              busy: batchBusy,
-              progress: batchProgress,
-              onMarkRead: function () { batchSetRead(true); },
-              onMarkUnread: function () { batchSetRead(false); },
-              onTranslate: batchTranslate,
-              onClear: clearSelection,
-            })
-          )
-        : null;
 
       var main;
       if (available === false) {
@@ -1795,27 +2148,21 @@
       }
 
       return el("div", null,
-        header, renderNotice(), toolbar, batchBar, main,
+        header, toolbar, main,
         el("div", { id: "airss-sentinel", style: { height: 8 } }),
         items.length > 0
           ? el("div", { style: Object.assign({}, S.note, { textAlign: "center", padding: "6px 0 14px" }) },
-              "滚过屏幕顶部的文章会自动标已读；快捷键 J/K 上下篇，打开文章后 T 翻译、N 注解")
+              scrollRead
+                ? "滚出屏幕顶部的文章会自动标已读（可在上方关闭）" +
+                  (autoReadCount ? " · 本次已自动标 " + autoReadCount + " 篇" : "") +
+                  "；快捷键 J/K 上下篇，打开文章后 T 翻译、N 注解"
+                : "自动已读已关闭，打开文章仍会标为已读；快捷键 J/K 上下篇，T 翻译，N 注解")
           : null,
         renderOverlay()
       );
     }
 
     /* ---- 订阅源页 ---- */
-    function renderNotice() {
-      if (!msg) return null;
-      return el("div", { style: msg.kind === "ok" ? S.okNotice : S.notice },
-        msg.text,
-        el("button", {
-          style: Object.assign({}, S.btn, { marginLeft: 10, padding: "2px 8px" }),
-          onClick: function () { setMsg(null); },
-        }, "关闭"));
-    }
-
     function field(label, node, wide) {
       return el("label", { style: wide ? Object.assign({}, S.field, S.fieldWide) : S.field },
         el("span", { style: S.label }, label), node);
@@ -1843,97 +2190,124 @@
     }
 
     function renderSubEditor(sub, d, isNew) {
+      var transRow = (function () {
+        var opts = LANGUAGES.slice();
+        var hasLang = false;
+        for (var i = 0; i < opts.length; i++) {
+          if (opts[i][0] === subTrans.target_language) hasLang = true;
+        }
+        if (!hasLang && subTrans.target_language) {
+          opts.unshift([subTrans.target_language, subTrans.target_language]);
+        }
+        return el("div", {
+          style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" },
+        },
+          el("span", { style: S.label }, "翻译语言"),
+          el("select", {
+            style: S.smallSelect,
+            value: subTrans.target_language,
+            onChange: function (e) {
+              setSubTrans(function (prev) {
+                return Object.assign({}, prev, { target_language: e.target.value });
+              });
+            },
+          }, opts.map(function (l) {
+            return el("option", { key: l[0], value: l[0] }, l[1]);
+          })),
+          check("打开文章时自动翻译", subTrans.auto_translate, function (e) {
+            setSubTrans(function (prev) {
+              return Object.assign({}, prev, { auto_translate: e.target.checked });
+            });
+          })
+        );
+      })();
+
       return el("div", {
         key: isNew ? "new-sub-editor" : "sub-editor-" + (sub && sub.id),
         style: Object.assign({}, S.subRow, {
-          alignItems: "stretch", flexDirection: "column", gap: 10,
+          alignItems: "stretch", flexWrap: "nowrap", flexDirection: "column", gap: 12,
           borderColor: "rgba(80,140,220,.55)",
         }),
       },
-        el("div", { style: { fontWeight: 700, fontSize: 14 } },
-          isNew ? "添加订阅" : "编辑订阅 · " + (sub.name || sub.id)),
+        el("div", { style: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" } },
+          el("span", { style: { fontWeight: 700, fontSize: 14 } },
+            isNew ? "添加订阅" : "编辑订阅 · " + (sub.name || sub.id)),
+          el("span", { style: S.note },
+            isNew ? "常用项在这一屏，过滤与翻译在「高级设置」" : "ID " + sub.id)
+        ),
         el("div", { style: S.formGrid },
+          field("RSS URL", el("input", {
+            style: S.input, type: "text", value: d.url,
+            placeholder: "https://example.com/feed.xml",
+            onChange: function (e) { setDraftField("url", e.target.value); },
+          }), true),
           field("名称", el("input", {
             style: S.input, type: "text", value: d.name,
             onChange: function (e) { setDraftField("name", e.target.value); },
-          })),
-          field("抓取间隔（分钟）", el("input", {
-            style: S.input, type: "number", min: 1, max: 10080, value: d.interval,
-            onChange: function (e) { setDraftField("interval", e.target.value); },
           })),
           field("所属分组", el("select", {
             style: S.input, value: String(d.source_group_id || 1),
             onChange: function (e) { setDraftField("source_group_id", e.target.value); },
           }, groupOptions(Number(d.source_group_id || 1)))),
-          field("最大图片数（0 = 不限）", el("input", {
-            style: S.input, type: "number", min: 0, value: d.max_image_number,
-            onChange: function (e) { setDraftField("max_image_number", e.target.value); },
-          })),
-          field("RSS URL", el("input", {
-            style: S.input, type: "text", value: d.url,
-            onChange: function (e) { setDraftField("url", e.target.value); },
-          }), true),
-          field("黑名单关键词", el("input", {
-            style: S.input, type: "text", value: d.black_keyword,
-            placeholder: "与插件 rss_subscription set_config 的 black_keyword 一致",
-            onChange: function (e) { setDraftField("black_keyword", e.target.value); },
-          })),
-          field("内容移除正则", el("input", {
-            style: S.input, type: "text", value: d.content_to_remove,
-            placeholder: "content_to_remove，可留空",
-            onChange: function (e) { setDraftField("content_to_remove", e.target.value); },
-          })),
-          field("Cookies", el("textarea", {
-            style: Object.assign({}, S.textarea, { minHeight: 64, fontFamily: "monospace" }),
-            value: d.cookies, placeholder: "cookies，可留空",
-            onChange: function (e) { setDraftField("cookies", e.target.value); },
-          }), true)
+          field("抓取间隔（分钟）", el("input", {
+            style: S.input, type: "number", min: 1, max: 10080, value: d.interval,
+            onChange: function (e) { setDraftField("interval", e.target.value); },
+          }))
         ),
         el("div", { style: { display: "flex", gap: 14, flexWrap: "wrap" } },
+          check("在展板显示", d.visible_in_panel !== false, function (e) {
+            setDraftField("visible_in_panel", e.target.checked);
+          }),
           check("启用总结聚合", d.ai_summary_enabled, function (e) {
             setDraftField("ai_summary_enabled", e.target.checked);
           }),
-          check("抓取走代理", d.enable_proxy, function (e) {
-            setDraftField("enable_proxy", e.target.checked);
-          }),
           check("暂停抓取", d.stop, function (e) {
             setDraftField("stop", e.target.checked);
-          }),
-          check("在展板显示", d.visible_in_panel !== false, function (e) {
-            setDraftField("visible_in_panel", e.target.checked);
           })
         ),
-        (function () {
-          var opts = LANGUAGES.slice();
-          var hasLang = false;
-          for (var i = 0; i < opts.length; i++) {
-            if (opts[i][0] === subTrans.target_language) hasLang = true;
-          }
-          if (!hasLang && subTrans.target_language) {
-            opts.unshift([subTrans.target_language, subTrans.target_language]);
-          }
-          return el("div", {
-            style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" },
+        isNew
+          ? el("div", { style: S.note },
+              "保存后可在「编辑」里绑定推送接收端；只有绑定了接收端才会启用推送。")
+          : el(SubscriberManager, {
+              subscriptionId: sub.id,
+              onChanged: function () { refreshConfig(); },
+              onMessage: function (kind, text) { toastApi.showToast(text, kind === "ok" ? "success" : "error"); },
+            }),
+        el("details", null,
+          el("summary", { style: { cursor: "pointer", fontSize: 13, opacity: 0.85 } },
+            "高级设置 · 过滤 / 图片 / Cookies / 代理 / 翻译"),
+          el("div", {
+            style: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
           },
-            el("span", { style: S.label }, "翻译设置"),
-            el("select", {
-              style: S.smallSelect,
-              value: subTrans.target_language,
-              onChange: function (e) {
-                setSubTrans(function (prev) {
-                  return Object.assign({}, prev, { target_language: e.target.value });
-                });
-              },
-            }, opts.map(function (l) {
-              return el("option", { key: l[0], value: l[0] }, l[1]);
-            })),
-            check("打开文章时自动翻译", subTrans.auto_translate, function (e) {
-              setSubTrans(function (prev) {
-                return Object.assign({}, prev, { auto_translate: e.target.checked });
-              });
-            })
-          );
-        })(),
+            el("div", { style: S.formGrid },
+              field("黑名单关键词", el("input", {
+                style: S.input, type: "text", value: d.black_keyword,
+                placeholder: "与插件 black_keyword 一致，可留空",
+                onChange: function (e) { setDraftField("black_keyword", e.target.value); },
+              })),
+              field("内容移除正则", el("input", {
+                style: S.input, type: "text", value: d.content_to_remove,
+                placeholder: "content_to_remove，可留空",
+                onChange: function (e) { setDraftField("content_to_remove", e.target.value); },
+              })),
+              field("最大图片数（0 = 不限）", el("input", {
+                style: S.input, type: "number", min: 0, value: d.max_image_number,
+                onChange: function (e) { setDraftField("max_image_number", e.target.value); },
+              })),
+              field("Cookies", el("textarea", {
+                style: Object.assign({}, S.textarea, { minHeight: 56, fontFamily: "monospace" }),
+                value: d.cookies, placeholder: "cookies，可留空",
+                onChange: function (e) { setDraftField("cookies", e.target.value); },
+              }), true)
+            ),
+            el("div", { style: { display: "flex", gap: 14, flexWrap: "wrap" } },
+              check("抓取走代理", d.enable_proxy, function (e) {
+                setDraftField("enable_proxy", e.target.checked);
+              })
+            ),
+            transRow
+          )
+        ),
         el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
           el("button", {
             style: S.btn, disabled: saveBusy,
@@ -1947,10 +2321,106 @@
       );
     }
 
+    /* ---- OPML 导入 / 导出 ---- */
+    function submitOpml(content, filename) {
+      setSaveBusy(true);
+      postJSON(API + "/opml/import", { content: content })
+        .then(function (d) {
+          var parts = [
+            "已从 " + (filename || "OPML") + " 导入 " +
+            ((d && d.created) || []).length + " 个订阅",
+          ];
+          if (d && d.groups_created && d.groups_created.length) {
+            parts.push("新建分组 " + d.groups_created.join("、"));
+          }
+          var skipped = (d && d.skipped) || [];
+          if (skipped.length) {
+            parts.push("跳过 " + skipped.length + " 个（已存在或格式不符）");
+          }
+          okMessage(parts.join("；"));
+          refreshConfig();
+        })
+        .catch(function (e) {
+          configMessage("OPML 导入失败：" + (e && e.message ? e.message : e));
+        })
+        .then(function () { setSaveBusy(false); });
+    }
+
+    function importOpmlFile() {
+      var input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".opml,.xml,text/xml,application/xml";
+      input.onchange = function () {
+        var file = input.files && input.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          submitOpml(String(reader.result || ""), file.name);
+        };
+        reader.onerror = function () { configMessage("读取 OPML 文件失败"); };
+        reader.readAsText(file);
+      };
+      input.click();
+    }
+
+    function exportOpml() {
+      fetchJSON(API + "/opml/export")
+        .then(function (d) {
+          if (!d || !d.ok || !d.opml) {
+            throw new Error((d && d.error) || "没有可导出的订阅");
+          }
+          var blob = new Blob([d.opml], { type: "text/x-opml;charset=utf-8" });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = d.filename || "airss-subscriptions.opml";
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+          okMessage("已导出 " + (d.count || 0) + " 个订阅");
+        })
+        .catch(function (e) {
+          configMessage("OPML 导出失败：" + (e && e.message ? e.message : e));
+        });
+    }
+
+    /* ---- 订阅列表（按分组折叠展示） ---- */
+    function renderSubRow(s) {
+      if (editId === s.id && draft) {
+        return renderSubEditor(s, draft, false);
+      }
+      return el("div", { key: s.id, style: Object.assign({}, S.subRow, { marginBottom: 8 }) },
+        el("div", { style: { flex: 1, minWidth: 240 } },
+          el("div", { style: { fontWeight: 600, fontSize: 14, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+            el("span", null, s.name || "(未命名)"),
+            s.enable_proxy ? el("span", { style: S.srcBadge }, "代理") : null,
+            s.unread ? el("span", { style: S.unreadBadge }, "未读 " + s.unread) : null,
+            s.error_count > 0
+              ? el("span", { style: S.aiBadge }, "失败 " + s.error_count + " 次")
+              : null
+          ),
+          el("div", { style: S.note },
+            "每 " + fmtInterval(s.interval) + " · 上次抓取 " +
+            (fmtDateValue(s.last_fetch) || "还没抓过")),
+          el("div", { style: { fontSize: 11, opacity: 0.5, wordBreak: "break-all" } }, s.url)
+        ),
+        el("div", { style: S.subActions },
+          switchBtn(!s.stop, "抓取", function (e) { onToggleStop(s, e); }),
+          switchBtn(s.ai_summary_enabled, "总结", function (e) { onToggleSummary(s, e); }),
+          el(SubscriptionVisibilityToggle, {
+            visible: s.visible_in_panel !== false,
+            onToggle: function (e) { onToggleVisibility(s, e); },
+          }),
+          el("button", { style: S.btn, onClick: function () { beginEditSub(s); } }, "编辑")
+        )
+      );
+    }
+
     function renderSubsTab() {
       if (available === false) {
         return el("div", { style: S.empty },
-          (msg && msg.text) || "airss 数据库还没生成（rss.db 不存在）。");
+          "airss 数据库还没生成（rss.db 不存在）。");
       }
       var running = subs.filter(function (s) { return !s.stop; }).length;
       var summaryOn = subs.filter(function (s) { return s.ai_summary_enabled; }).length;
@@ -1958,59 +2428,85 @@
         el("span", { style: S.title }, "订阅源设置"),
         el("span", { style: S.note }, "共 " + subs.length + " 个 · 抓取中 " + running + " · 总结聚合 " + summaryOn),
         el("button", { style: S.btn, onClick: beginAdd }, "添加订阅"),
+        el("button", { style: S.btn, onClick: importOpmlFile, disabled: saveBusy }, "导入 OPML"),
+        el("button", { style: S.btn, onClick: exportOpml, disabled: saveBusy }, "导出 OPML"),
         el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
       );
+
+      // 按分组归类；没有订阅的分组也显示，方便挑分组添加
+      var sections = [];
+      var seen = {};
+      groups.forEach(function (g) {
+        seen[g.id] = true;
+        sections.push({
+          id: g.id,
+          name: g.name,
+          in_all: g.in_all !== false,
+          items: subs.filter(function (s) { return s.group_id === g.id; }),
+        });
+      });
+      subs.forEach(function (s) {
+        if (seen[s.group_id]) return;
+        seen[s.group_id] = true;
+        sections.push({
+          id: s.group_id,
+          name: "分组 " + s.group_id,
+          in_all: true,
+          items: subs.filter(function (x) { return x.group_id === s.group_id; }),
+        });
+      });
+
       return el("div", null,
         header,
         el("div", { style: Object.assign({}, S.note, { marginBottom: 10 }) },
-          "这里的字段与插件 rss_subscription / rss_group 读写同一张 airss 数据库表。" +
-          "总结开 = 文章进入所在分组的定时总结，不逐条推送；抓取关 = 暂停抓取与推送。" +
+          "字段与插件 rss_subscription / rss_group 读写同一张 airss 数据库表。" +
+          "按钮即状态：抓取 · 开 = 正在抓取与推送，总结 · 开 = 文章进分组定时总结。" +
+          "分组默认收起，点「设置」可控制它是否出现在展板的「全部分组」里。" +
           "排期与提示词在「总结」页配置。"),
-        renderNotice(),
         adding ? el("div", { style: { marginBottom: 12 } },
           renderSubEditor(null, newDraft, true)) : null,
-        !subs.length && !adding
-          ? el("div", { style: S.empty }, "还没有订阅源，点上方「添加订阅」创建。")
-          : el("div", { style: S.listWrap }, subs.map(function (s) {
-            if (editId === s.id && draft) {
-              return renderSubEditor(s, draft, false);
-            }
-            return el("div", { key: s.id, style: S.subRow },
-              el("div", { style: { flex: 1, minWidth: 240 } },
-                el("div", { style: { fontWeight: 600, fontSize: 14, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
-                  el("span", null, s.name || "(未命名)"),
-                  el("span", { style: S.srcBadge }, subGroupName(groups, s.group_id)),
-                  s.stop ? el("span", { style: S.aiBadge }, "已暂停") : null,
-                  s.ai_summary_enabled ? el("span", { style: S.aiBadge }, "总结聚合") : null,
-                  s.enable_proxy ? el("span", { style: S.srcBadge }, "代理") : null,
-                  s.visible_in_panel === false ? el("span", { style: S.badgeSoft }, "面板已隐藏") : null,
-                  s.unread ? el("span", { style: S.unreadBadge }, "未读 " + s.unread) : null,
-                  s.error_count > 0 ? el("span", { style: S.aiBadge }, "失败 " + s.error_count + " 次") : null
+        !subs.length && !groups.length && !adding
+          ? el("div", { style: S.empty }, "还没有订阅源，点上方「添加订阅」或「导入 OPML」创建。")
+          : el("div", null, sections.map(function (g) {
+              var unread = g.items.reduce(function (sum, s) { return sum + (s.unread || 0); }, 0);
+              var paused = g.items.filter(function (s) { return s.stop; }).length;
+              var open = groupSetId === g.id;
+              return el(SubGroup, {
+                key: "grp-" + g.id,
+                name: g.name,
+                meta: el("div", { style: S.groupMeta },
+                  el("span", { style: S.note },
+                    g.items.length + " 个订阅源" +
+                    (unread ? " · 未读 " + unread : "") +
+                    (paused ? " · 暂停 " + paused + " 个" : "") +
+                    (g.in_all ? "" : " · 不在全部分组")),
+                  el("button", {
+                    style: Object.assign({}, S.btn, {
+                      padding: "1px 9px", fontSize: 12,
+                      marginLeft: "auto",
+                    }),
+                    onClick: function () { setGroupSetId(open ? null : g.id); },
+                  }, open ? "收起设置" : "设置")
                 ),
-                el("div", { style: S.note },
-                  "ID " + s.id + " · 每 " + fmtInterval(s.interval) + " · 上次抓取 " +
-                  (fmtDateValue(s.last_fetch) || "还没抓过")),
-                el("div", { style: { fontSize: 11, opacity: 0.5, wordBreak: "break-all" } }, s.url),
-                (s.black_keyword || s.content_to_remove || s.cookies || s.max_image_number)
-                  ? el("div", { style: Object.assign({}, S.note, { fontSize: 11 }) },
-                      (s.black_keyword ? "黑名单：" + s.black_keyword + "　" : "") +
-                      (s.content_to_remove ? "移除正则：" + s.content_to_remove + "　" : "") +
-                      (s.max_image_number ? "图片上限：" + s.max_image_number + "　" : "") +
-                      (s.cookies ? "已配置 Cookies" : ""))
-                  : null
-              ),
-              el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-                switchBtn(s.ai_summary_enabled, "总结", function (e) { onToggleSummary(s, e); }),
-                switchBtn(!s.stop, "抓取", function (e) { onToggleStop(s, e); }),
-                switchBtn(s.enable_proxy, "代理", function (e) { onToggleField(s, "enable_proxy", e); }),
-                el(SubscriptionVisibilityToggle, {
-                  visible: s.visible_in_panel !== false,
-                  onToggle: function (e) { onToggleVisibility(s, e); },
-                }),
-                el("button", { style: S.btn, onClick: function () { beginEditSub(s); } }, "编辑设置")
-              )
-            );
-          }))
+                extra: open ? el("div", { style: S.groupSettings },
+                  el("button", {
+                    style: Object.assign({}, S.switchBtn, {
+                      borderColor: g.in_all ? "rgba(60,160,80,.7)" : "rgba(127,127,127,.45)",
+                    }, g.in_all ? S.switchOn : null),
+                    onClick: function () { onToggleGroupInAll(g); },
+                    title: "控制该分组是否出现在展板的「全部分组」视图",
+                  }, g.in_all ? "全部分组 · 显示" : "全部分组 · 隐藏"),
+                  el("span", { style: S.note },
+                    g.in_all
+                      ? "该分组的文章会出现在「全部分组」视图和全局计数里。"
+                      : "只在选中「" + g.name + "」时显示；「全部分组」视图和全局未读计数不含该分组。"),
+                  el("span", { style: S.note }, "排期与提示词在「总结」页。")
+                ) : null,
+              }, g.items.length
+                ? g.items.map(renderSubRow)
+                : el("div", { style: Object.assign({}, S.note, { padding: "2px 0 8px" }) },
+                    "该分组还没有订阅源，可在编辑订阅时选择它。"));
+            }))
       );
     }
 
@@ -2063,13 +2559,11 @@
       setGroupAdd(true);
       setGroupNew("");
       setGroupEdit(null);
-      setMsg(null);
     }
 
     function saveNewGroup() {
       var name = String(groupNew || "").trim();
       if (!name) { configMessage("分组名称不能为空"); return; }
-      setMsg(null);
       postJSON(API + "/board/groups", { name: name, schedules: [] })
         .then(function () {
           okMessage("已添加分组「" + name + "」");
@@ -2083,7 +2577,6 @@
     function beginRenameGroup(g) {
       setGroupEdit(g.id);
       setGroupName(g.name || "");
-      setMsg(null);
     }
 
     function saveGroupName(g) {
@@ -2112,7 +2605,7 @@
     function renderSummaryTab() {
       if (available === false) {
         return el("div", { style: S.empty },
-          (summary && summary.error) || (msg && msg.text) || "airss 数据库还没生成（rss.db 不存在）。");
+          (summary && summary.error) || "airss 数据库还没生成（rss.db 不存在）。");
       }
       if (sumLoading && !summary) return el("div", { style: S.empty }, "加载中…");
       if (!summary || !summary.available) {
@@ -2124,7 +2617,6 @@
       }
       var sourceLabel = { group: "本分组自定义", global: "面板全局", default: "内置默认" };
       var kids = [
-        msg ? el("div", { key: "notice", style: { marginBottom: 12 } }, renderNotice()) : null,
         el("div", { key: "groupbar", style: S.header },
           el("span", { style: S.title }, "总结与分组"),
           el("span", { style: S.note }, "分组 " + (summary.groups || []).length + " 个"),
@@ -2301,7 +2793,8 @@
         return el("button", {
           key: td[0],
           style: Object.assign({}, S.tab, tab === td[0] ? S.tabOn : null),
-          onClick: function () { setTab(td[0]); },
+          title: td[0] === "board" ? "回到顶部并按当前筛选刷新" : "",
+          onClick: function () { onBoardTabClick(td[0]); },
         }, td[1]);
       }),
       tab === "board" && counts.unread > 0
@@ -2313,7 +2806,11 @@
       : tab === "subs" ? renderSubsTab()
       : renderSummaryTab();
 
-    return el("div", { style: S.page }, tabsBar, body);
+    return el("div", { id: "airss-page", style: S.page },
+      tabsBar,
+      body,
+      ToastComp ? el(ToastComp, { key: "toast", toast: toastApi.toast }) : null
+    );
   }
 
   registry.register("airss", BoardPage);
