@@ -81,6 +81,8 @@ class RSSGroup:
     schedules: List[str] = field(default_factory=list)  # HH:MM or 5-field cron
     persona_id: Optional[str] = None
     persona_prompt: Optional[str] = None
+    # 分组总结模型覆盖：只覆盖模型名，provider/鉴权仍用插件全局配置。
+    summary_model: Optional[str] = None
 
 
 @dataclass

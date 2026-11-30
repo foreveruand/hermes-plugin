@@ -263,9 +263,38 @@ def test_group_crud_and_delete_guard(api, tmp_path):
     group_id = created["group_id"]
     api.board_update_group(group_id, {"name": "改名分组", "persona_prompt": "p"})
 
+    names = {g["id"]: g["name"] for g in api.board_meta()["groups"]}
+    assert names[group_id] == "改名分组"
+
+    api.board_update_group(group_id, {"summary_model": " gpt-4.1-mini "})
+    summary = api.board_summary_config()
+    row = [g for g in summary["groups"] if g["id"] == group_id][0]
+    assert row["summary_model"] == "gpt-4.1-mini"
+
+    api.board_update_group(group_id, {"summary_model": ""})
+    summary = api.board_summary_config()
+    row = [g for g in summary["groups"] if g["id"] == group_id][0]
+    assert row["summary_model"] == ""
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_update_group(group_id, {"summary_model": 123})
+    assert exc.value.status_code == 400
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_update_group(group_id, {"name": "   "})
+    assert exc.value.status_code == 400
+
     with pytest.raises(api.HTTPException) as exc:
         api.board_delete_group(2)
     assert exc.value.status_code == 409
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_delete_group(999)
+    assert exc.value.status_code == 404
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_delete_group(1)
+    assert exc.value.status_code == 400
 
     assert api.board_delete_group(group_id)["ok"] is True
 
@@ -513,9 +542,11 @@ class _FakeLlm:
     def __init__(self, text: str):
         self.text = text
         self.calls = []
+        self.kwargs_seen = []
 
-    def complete(self, messages, **_kwargs):
+    def complete(self, messages, **kwargs):
         self.calls.append(messages)
+        self.kwargs_seen.append(kwargs)
         return types.SimpleNamespace(text=self.text)
 
 
@@ -633,21 +664,30 @@ def test_translate_config_crud(api, tmp_path):
     default = api.get_translate_config(2)
     assert default["target_language"] == "zh-CN"
     assert default["auto_translate"] is False
+    assert default["model"] == ""
     assert default["configured"] is False
 
     saved = api.update_translate_config(
-        2, {"target_language": "ja", "auto_translate": True}
+        2, {"target_language": "ja", "auto_translate": True, "model": " gpt-4.1-mini "}
     )
     assert saved == {
         "ok": True,
         "subscription_id": 2,
         "target_language": "ja",
         "auto_translate": True,
+        "model": "gpt-4.1-mini",
     }
     loaded = api.get_translate_config(2)
     assert loaded["target_language"] == "ja"
     assert loaded["auto_translate"] is True
+    assert loaded["model"] == "gpt-4.1-mini"
     assert loaded["configured"] is True
+
+    # 留空保存 = 清除模型覆盖
+    cleared = api.update_translate_config(
+        2, {"target_language": "ja", "auto_translate": True, "model": ""}
+    )
+    assert cleared["model"] == ""
 
     with pytest.raises(api.HTTPException) as exc:
         api.update_translate_config(999, {"target_language": "ja"})
@@ -657,6 +697,53 @@ def test_translate_config_crud(api, tmp_path):
     assert exc.value.status_code == 400
     with pytest.raises(api.HTTPException) as exc:
         api.update_translate_config(2, {"auto_translate": "yes"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.update_translate_config(2, {"model": "m" * 201})
+    assert exc.value.status_code == 400
+
+
+def test_board_settings_defaults_and_save(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    defaults = api.board_settings()
+    assert defaults["available"] is True
+    assert defaults["summary_prompt"] == "global prompt"
+    assert defaults["translate"] == {
+        "target_language": "zh-CN",
+        "auto_translate": False,
+        "model": "",
+    }
+
+    saved = api.board_set_translate_settings(
+        {"target_language": "ja", "auto_translate": True, "model": " gpt-4.1-mini "}
+    )
+    assert saved["ok"] is True
+    assert saved["translate"] == {
+        "target_language": "ja",
+        "auto_translate": True,
+        "model": "gpt-4.1-mini",
+    }
+
+    loaded = api.board_settings()
+    assert loaded["translate"] == saved["translate"]
+
+    # 留空模型 = 清除覆盖
+    cleared = api.board_set_translate_settings(
+        {"target_language": "ja", "auto_translate": False, "model": ""}
+    )
+    assert cleared["translate"]["model"] == ""
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_translate_settings({"target_language": "bad lang!"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_translate_settings({"auto_translate": "yes"})
+    assert exc.value.status_code == 400
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_translate_settings({"model": "m" * 201})
     assert exc.value.status_code == 400
 
 
@@ -708,15 +795,21 @@ def test_translate_article_uses_cache_and_sanitizes(api, tmp_path):
     assert "script" not in first["translated_content"].lower()
     assert first["cached"] is False
     assert len(fake.calls) == 1
+    # 订阅没配置翻译模型时不传 model，走宿主默认
+    assert "model" not in fake.kwargs_seen[0]
 
     second = api.translate_article(2, {"target_language": "zh-CN"})
     assert second["cached"] is True
     assert second["translated_content"] == first["translated_content"]
     assert len(fake.calls) == 1
 
-    # force 重新翻译会再调一次 LLM
+    # force 重新翻译会再调一次 LLM，且带上「设置」页的全局翻译模型
+    api.board_set_translate_settings(
+        {"target_language": "zh-CN", "auto_translate": False, "model": "gpt-4.1-mini"}
+    )
     api.translate_article(2, {"target_language": "zh-CN", "force": True})
     assert len(fake.calls) == 2
+    assert fake.kwargs_seen[-1]["model"] == "gpt-4.1-mini"
 
     with pytest.raises(api.HTTPException) as exc:
         api.translate_article(2, {"target_language": "bad lang!"})

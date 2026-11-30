@@ -70,4 +70,46 @@ async def test_tools_crud(tmp_path):
     assert res_fetch["success"] is True
     assert "rsshub.app/bilibili/ranking" in res_fetch["rsshub_url"]
 
+    # 7. 分组重命名与删除规则：空名拒绝、非空分组不可删
+    res_rename = await handlers.handle_rss_group(
+        action="update", group_id=group_id, name="  "
+    )
+    assert res_rename["success"] is False
+    res_rename = await handlers.handle_rss_group(
+        action="update", group_id=group_id, name="Renamed Group"
+    )
+    assert res_rename["success"] is True
+    assert (await db.get_group(group_id)).name == "Renamed Group"
+
+    res_model = await handlers.handle_rss_group(
+        action="update", group_id=group_id, summary_model=" gpt-4.1-mini "
+    )
+    assert res_model["success"] is True
+    assert (await db.get_group(group_id)).summary_model == "gpt-4.1-mini"
+    res_model_clear = await handlers.handle_rss_group(
+        action="update", group_id=group_id, summary_model=""
+    )
+    assert res_model_clear["success"] is True
+    assert (await db.get_group(group_id)).summary_model is None
+
+    moved = await handlers.handle_rss_subscription(
+        action="set_config", subscription_id=sub_id, key="source_group_id", value=group_id
+    )
+    assert moved["success"] is True
+    res_del_busy = await handlers.handle_rss_group(action="delete", group_id=group_id)
+    assert res_del_busy["success"] is False
+    assert "subscription" in res_del_busy["error"]
+
+    moved_back = await handlers.handle_rss_subscription(
+        action="set_config", subscription_id=sub_id, key="source_group_id", value=1
+    )
+    assert moved_back["success"] is True
+    res_del_missing = await handlers.handle_rss_group(action="delete", group_id=999)
+    assert res_del_missing["success"] is False
+    res_del_default = await handlers.handle_rss_group(action="delete", group_id=1)
+    assert res_del_default["success"] is False
+    res_del = await handlers.handle_rss_group(action="delete", group_id=group_id)
+    assert res_del["success"] is True
+    assert await db.get_group(group_id) is None
+
     await db.close()

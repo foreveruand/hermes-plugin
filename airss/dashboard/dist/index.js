@@ -409,7 +409,7 @@
           "aria-expanded": open ? "true" : "false",
           title: open ? "收起分组" : "展开分组",
         }, open ? "▾" : "▸"),
-        el("span", null, props.name),
+        props.nameNode || el("span", null, props.name),
         props.meta
       ),
       props.extra || null,
@@ -741,20 +741,20 @@
           })
           .catch(function () {});
       }
-      // 订阅级翻译配置：自动翻译 + 默认目标语言
-      if (current.subscription_id) {
-        fetchJSON(API + "/subscriptions/" + current.subscription_id + "/translate-config")
-          .then(function (cfg) {
-            if (!cfg) return;
-            if (cfg.target_language) {
-              setLang(cfg.target_language);
-              if (props.onLangChange) props.onLangChange(cfg.target_language);
-            }
-            var already = props.translationCache && props.translationCache[current.id];
-            if (cfg.auto_translate && !already) {
-              doTranslate(cfg.target_language || lang);
-            }
-          })
+      // 全局翻译设置（「设置」页）：默认目标语言 + 打开文章自动翻译
+      var ts = props.translateSettings;
+      function applyTranslateSettings(cfg) {
+        if (!cfg) return;
+        var language = cfg.target_language || "zh-CN";
+        setLang(language);
+        var already = props.translationCache && props.translationCache[current.id];
+        if (cfg.auto_translate && !already) doTranslate(language);
+      }
+      if (ts) {
+        applyTranslateSettings(ts);
+      } else {
+        fetchJSON(API + "/board/settings")
+          .then(function (d) { applyTranslateSettings(d && d.translate); })
           .catch(function () {});
       }
       function onKey(e) {
@@ -982,6 +982,8 @@
 
     var sumState = useState(null); // /board/summary 的返回
     var summary = sumState[0], setSummary = sumState[1];
+    var settingsState = useState(null); // /board/settings 的返回（全局参数）
+    var settings = settingsState[0], setSettings = settingsState[1];
     var sumLoadState = useState(false);
     var sumLoading = sumLoadState[0], setSumLoading = sumLoadState[1];
     var sumErrState = useState("");
@@ -998,8 +1000,6 @@
     var newDraft = newDraftState[0], setNewDraft = newDraftState[1];
     var saveBusyState = useState(false);
     var saveBusy = saveBusyState[0], setSaveBusy = saveBusyState[1];
-    var subTransState = useState({ target_language: "zh-CN", auto_translate: false });
-    var subTrans = subTransState[0], setSubTrans = subTransState[1];
     // Hermes 自带的右上角 toast（useToast + components.Toast）
     var toastApi = useToastHook();
 
@@ -1052,8 +1052,6 @@
           if (!d || !d.available) {
             setSumErr((d && (d.error || d.detail)) || "总结配置暂时读不到");
           }
-          // 总结接口同时返回全部订阅，和订阅源页共用同一份状态，避免开关不一致。
-          if (d && d.available && Array.isArray(d.subscriptions)) setSubs(d.subscriptions);
         })
         .catch(function (e) {
           setSumErr("读取总结配置失败：" + (e && e.message ? e.message : e));
@@ -1061,8 +1059,16 @@
         .then(function () { setSumLoading(false); });
     }
 
+    function loadSettings() {
+      return fetchJSON(API + "/board/settings")
+        .then(function (d) {
+          setSettings(d || null);
+        })
+        .catch(function () {});
+    }
+
     function refreshConfig() {
-      return Promise.all([loadMeta(), loadSummary()]).catch(function () {});
+      return Promise.all([loadMeta(), loadSummary(), loadSettings()]).catch(function () {});
     }
 
     var loadItems = useCallback(function (reset, off) {
@@ -1114,9 +1120,10 @@
         .then(function () { setLoading(false); });
     }, [view, groupId, subId, query, sort]);
 
-    useEffect(function () { loadMeta(); }, []);
+    useEffect(function () { loadMeta(); loadSettings(); }, []);
     useEffect(function () { if (tab === "board") loadItems(true); }, [loadItems, tab]);
     useEffect(function () { if (tab === "summary") loadSummary(); }, [tab]);
+    useEffect(function () { if (tab === "settings") loadSettings(); }, [tab]);
 
     /* ---- 瀑布流：流末尾观察器自动加载下一页 ---- */
     useEffect(function () {
@@ -1681,16 +1688,6 @@
       setEditId(sub.id);
       setDraft(draftFromSub(sub));
       setAdding(false);
-      setSubTrans({ target_language: "zh-CN", auto_translate: false });
-      fetchJSON(API + "/subscriptions/" + sub.id + "/translate-config")
-        .then(function (cfg) {
-          if (!cfg) return;
-          setSubTrans({
-            target_language: cfg.target_language || "zh-CN",
-            auto_translate: !!cfg.auto_translate,
-          });
-        })
-        .catch(function () {});
     }
 
     function closeEditor() {
@@ -1698,7 +1695,6 @@
       setDraft(null);
       setAdding(false);
       setNewDraft(emptySubDraft());
-      setSubTrans({ target_language: "zh-CN", auto_translate: false });
     }
 
     function setDraftField(key, value) {
@@ -1722,13 +1718,6 @@
       };
     }
 
-    function saveTranslateConfig(subId) {
-      return requestJSON("PUT", API + "/subscriptions/" + subId + "/translate-config", {
-        target_language: subTrans.target_language || "zh-CN",
-        auto_translate: !!subTrans.auto_translate,
-      });
-    }
-
     function saveSub() {
       if (!draft) return;
       var payload = subPayload(draft);
@@ -1740,11 +1729,7 @@
       requestJSON("PATCH", API + "/board/subscriptions/" + editId, payload)
         .then(function (d) {
           applySub(d.subscription);
-          return saveTranslateConfig(d.subscription.id)
-            .then(function () { okMessage("已保存「" + payload.name + "」的订阅设置"); })
-            .catch(function (e) {
-              configMessage("订阅已保存，但翻译设置保存失败：" + e.message);
-            });
+          okMessage("已保存「" + payload.name + "」的订阅设置");
         })
         .then(function () {
           closeEditor();
@@ -1776,7 +1761,7 @@
       setAdding(true);
       setEditId(null);
       setDraft(null);
-      setSubTrans({ target_language: "zh-CN", auto_translate: false });
+      setSubTrans({ target_language: "zh-CN", auto_translate: false, model: "" });
     }
 
     function saveNewSub() {
@@ -1791,12 +1776,7 @@
           okMessage("已添加订阅「" + payload.name + "」");
           setAdding(false);
           setNewDraft(emptySubDraft());
-          if (d.subscription) {
-            applySub(d.subscription);
-            return saveTranslateConfig(d.subscription.id).catch(function (e) {
-              configMessage("订阅已添加，但翻译设置保存失败：" + e.message);
-            });
-          }
+          if (d.subscription) applySub(d.subscription);
         })
         .then(function () {
           refreshConfig();
@@ -1986,6 +1966,7 @@
         detail: detail,
         defaultLang: transLang,
         translationCache: transCache,
+        translateSettings: (settings && settings.available) ? settings.translate : null,
         notesCache: notesCache,
         onClose: closeOverlay,
         onTranslation: cacheTranslation,
@@ -2190,38 +2171,6 @@
     }
 
     function renderSubEditor(sub, d, isNew) {
-      var transRow = (function () {
-        var opts = LANGUAGES.slice();
-        var hasLang = false;
-        for (var i = 0; i < opts.length; i++) {
-          if (opts[i][0] === subTrans.target_language) hasLang = true;
-        }
-        if (!hasLang && subTrans.target_language) {
-          opts.unshift([subTrans.target_language, subTrans.target_language]);
-        }
-        return el("div", {
-          style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" },
-        },
-          el("span", { style: S.label }, "翻译语言"),
-          el("select", {
-            style: S.smallSelect,
-            value: subTrans.target_language,
-            onChange: function (e) {
-              setSubTrans(function (prev) {
-                return Object.assign({}, prev, { target_language: e.target.value });
-              });
-            },
-          }, opts.map(function (l) {
-            return el("option", { key: l[0], value: l[0] }, l[1]);
-          })),
-          check("打开文章时自动翻译", subTrans.auto_translate, function (e) {
-            setSubTrans(function (prev) {
-              return Object.assign({}, prev, { auto_translate: e.target.checked });
-            });
-          })
-        );
-      })();
-
       return el("div", {
         key: isNew ? "new-sub-editor" : "sub-editor-" + (sub && sub.id),
         style: Object.assign({}, S.subRow, {
@@ -2233,7 +2182,7 @@
           el("span", { style: { fontWeight: 700, fontSize: 14 } },
             isNew ? "添加订阅" : "编辑订阅 · " + (sub.name || sub.id)),
           el("span", { style: S.note },
-            isNew ? "常用项在这一屏，过滤与翻译在「高级设置」" : "ID " + sub.id)
+            isNew ? "常用项在这一屏，过滤与图片在「高级设置」" : "ID " + sub.id)
         ),
         el("div", { style: S.formGrid },
           field("RSS URL", el("input", {
@@ -2275,7 +2224,7 @@
             }),
         el("details", null,
           el("summary", { style: { cursor: "pointer", fontSize: 13, opacity: 0.85 } },
-            "高级设置 · 过滤 / 图片 / Cookies / 代理 / 翻译"),
+            "高级设置 · 过滤 / 图片 / Cookies / 代理（翻译在「设置」页）"),
           el("div", {
             style: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
           },
@@ -2305,7 +2254,6 @@
                 setDraftField("enable_proxy", e.target.checked);
               })
             ),
-            transRow
           )
         ),
         el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
@@ -2428,6 +2376,7 @@
         el("span", { style: S.title }, "订阅源设置"),
         el("span", { style: S.note }, "共 " + subs.length + " 个 · 抓取中 " + running + " · 总结聚合 " + summaryOn),
         el("button", { style: S.btn, onClick: beginAdd }, "添加订阅"),
+        el("button", { style: S.btn, onClick: beginAddGroup }, "添加分组"),
         el("button", { style: S.btn, onClick: importOpmlFile, disabled: saveBusy }, "导入 OPML"),
         el("button", { style: S.btn, onClick: exportOpml, disabled: saveBusy }, "导出 OPML"),
         el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
@@ -2452,6 +2401,7 @@
           id: s.group_id,
           name: "分组 " + s.group_id,
           in_all: true,
+          missing: true, // groups 表里没有这条：只读兜底，不能重命名/删除
           items: subs.filter(function (x) { return x.group_id === s.group_id; }),
         });
       });
@@ -2461,10 +2411,24 @@
         el("div", { style: Object.assign({}, S.note, { marginBottom: 10 }) },
           "字段与插件 rss_subscription / rss_group 读写同一张 airss 数据库表。" +
           "按钮即状态：抓取 · 开 = 正在抓取与推送，总结 · 开 = 文章进分组定时总结。" +
-          "分组默认收起，点「设置」可控制它是否出现在展板的「全部分组」里。" +
-          "排期与提示词在「总结」页配置。"),
+          "分组右侧可直接重命名或删除（删除仅限空分组，与 /rssgroup 命令一致）；" +
+          "点「设置」可控制它是否出现在展板的「全部分组」里。" +
+          "排期、提示词与总结模型在「总结」页配置；翻译语言、自动翻译与翻译模型在「设置」页配置。"),
         adding ? el("div", { style: { marginBottom: 12 } },
           renderSubEditor(null, newDraft, true)) : null,
+        groupAdd ? el("div", { style: Object.assign({}, S.groupCard, { marginBottom: 12 }) },
+          el("div", { style: { fontWeight: 700 } }, "新建分组"),
+          el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            el("input", {
+              style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
+              value: groupNew, placeholder: "分组名称",
+              onChange: function (e) { setGroupNew(e.target.value); },
+              onKeyDown: function (e) { if (e.key === "Enter") saveNewGroup(); },
+            }),
+            el("button", { style: S.btn, onClick: saveNewGroup }, "创建"),
+            el("button", { style: S.btn, onClick: function () { setGroupAdd(false); } }, "取消")
+          )
+        ) : null,
         !subs.length && !groups.length && !adding
           ? el("div", { style: S.empty }, "还没有订阅源，点上方「添加订阅」或「导入 OPML」创建。")
           : el("div", null, sections.map(function (g) {
@@ -2474,12 +2438,14 @@
               return el(SubGroup, {
                 key: "grp-" + g.id,
                 name: g.name,
+                nameNode: groupEdit === g.id ? renderGroupNameEditor(g) : null,
                 meta: el("div", { style: S.groupMeta },
                   el("span", { style: S.note },
                     g.items.length + " 个订阅源" +
                     (unread ? " · 未读 " + unread : "") +
                     (paused ? " · 暂停 " + paused + " 个" : "") +
                     (g.in_all ? "" : " · 不在全部分组")),
+                  g.missing ? null : renderGroupActions(g, g.items.length, true),
                   el("button", {
                     style: Object.assign({}, S.btn, {
                       padding: "1px 9px", fontSize: 12,
@@ -2500,7 +2466,7 @@
                     g.in_all
                       ? "该分组的文章会出现在「全部分组」视图和全局计数里。"
                       : "只在选中「" + g.name + "」时显示；「全部分组」视图和全局未读计数不含该分组。"),
-                  el("span", { style: S.note }, "排期与提示词在「总结」页。")
+                  el("span", { style: S.note }, "排期、提示词与总结模型在「总结」页。")
                 ) : null,
               }, g.items.length
                 ? g.items.map(renderSubRow)
@@ -2510,7 +2476,7 @@
       );
     }
 
-    /* ---- 总结页 ---- */
+    /* ---- 分组页（原「总结」页） ---- */
     function PromptEditor(props) {
       // props: {initial, placeholder, onSave(text), saveLabel, draftKey}
       // 草稿存 refBox：父级重渲染导致组件重挂载时，未保存的输入不丢。
@@ -2602,6 +2568,182 @@
         .catch(function (e) { configMessage("删除分组失败：" + e.message); });
     }
 
+    /* 分组名称编辑器：订阅源页与分组页共用，保证两处重命名行为一致 */
+    function renderGroupNameEditor(g) {
+      return el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", flex: 1 } },
+        el("input", {
+          style: Object.assign({}, S.input, { flex: 1, minWidth: 180 }),
+          value: groupName,
+          placeholder: "分组名称",
+          autoFocus: true,
+          onChange: function (e) { setGroupName(e.target.value); },
+          onKeyDown: function (e) {
+            if (e.key === "Enter") saveGroupName(g);
+            if (e.key === "Escape") setGroupEdit(null);
+          },
+        }),
+        el("button", { style: S.btn, onClick: function () { saveGroupName(g); } }, "保存名称"),
+        el("button", { style: S.btn, onClick: function () { setGroupEdit(null); } }, "取消")
+      );
+    }
+
+    /* 分组操作按钮：重命名 + 删除（只有空分组可删，与命令 /rssgroup 一致） */
+    function renderGroupActions(g, subCount, compact) {
+      if (groupEdit === g.id) return null;
+      var blocked = !!subCount;
+      var size = compact ? { padding: "1px 9px", fontSize: 12 } : null;
+      // 非空分组的删除按钮置灰但仍可点：点了给出与命令相同的提示，
+      // 避免触屏设备拿不到 title 提示。
+      var deleteStyle = blocked
+        ? Object.assign({}, S.btn, { opacity: 0.45, cursor: "not-allowed" })
+        : S.dangerBtn;
+      return [
+        el("button", {
+          key: "rename",
+          style: size ? Object.assign({}, S.btn, size) : S.btn,
+          onClick: function () { beginRenameGroup(g); },
+        }, "重命名"),
+        el("button", {
+          key: "delete",
+          style: size ? Object.assign({}, deleteStyle, size) : deleteStyle,
+          "aria-disabled": blocked ? "true" : "false",
+          title: blocked
+            ? "分组内还有 " + subCount + " 个订阅，先把订阅移到别的分组再删除"
+            : "删除空分组",
+          onClick: function () {
+            if (blocked) {
+              configMessage(
+                "分组「" + g.name + "」还有 " + subCount + " 个订阅，" +
+                "先把订阅移到别的分组再删除。"
+              );
+              return;
+            }
+            deleteGroup(g);
+          },
+        }, "删除分组"),
+      ];
+    }
+
+    /* ---- 设置页（全局参数） ---- */
+    function TranslateSettingsCard(props) {
+      var s = props.settings || {};
+      var st = useState(function () {
+        return {
+          target_language: s.target_language || "zh-CN",
+          auto_translate: !!s.auto_translate,
+          model: s.model || "",
+        };
+      });
+      var t = st[0], setT = st[1];
+      var savedSt = useState(false);
+      var saved = savedSt[0], setSaved = savedSt[1];
+      var busySt = useState(false);
+      var busy = busySt[0], setBusy = busySt[1];
+      var opts = LANGUAGES.slice();
+      var hasLang = opts.some(function (l) { return l[0] === t.target_language; });
+      if (!hasLang && t.target_language) opts.unshift([t.target_language, t.target_language]);
+
+      function save() {
+        setBusy(true);
+        setSaved(false);
+        requestJSON("PUT", API + "/board/settings/translate", {
+          target_language: t.target_language || "zh-CN",
+          auto_translate: !!t.auto_translate,
+          model: String(t.model || "").trim(),
+        })
+          .then(function () {
+            setSaved(true);
+            loadSettings();
+          })
+          .catch(function (e) { configMessage("保存翻译设置失败：" + e.message); })
+          .then(function () { setBusy(false); });
+      }
+
+      return el("div", { style: S.groupCard },
+        el("div", { style: { fontWeight: 700, fontSize: 15 } }, "翻译设置"),
+        el("div", { style: S.note },
+          "全局生效：文章详情页默认翻译成该语言；开启自动翻译后，打开文章即自动翻译。" +
+          "翻译模型只覆盖模型名，provider / baseurl / apikey 仍由 Hermes 宿主决定；留空 = 跟随宿主默认。"),
+        el("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
+          el("span", { style: S.label }, "目标语言"),
+          el("select", {
+            style: S.smallSelect, value: t.target_language,
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { target_language: e.target.value }); });
+            },
+          }, opts.map(function (l) {
+            return el("option", { key: l[0], value: l[0] }, l[1]);
+          })),
+          check("打开文章时自动翻译", t.auto_translate, function (e) {
+            setT(function (prev) { return Object.assign({}, prev, { auto_translate: e.target.checked }); });
+          })
+        ),
+        el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          el("input", {
+            style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
+            value: t.model, placeholder: "留空跟随宿主默认，例如 gpt-4.1-mini",
+            onChange: function (e) {
+              setT(function (prev) { return Object.assign({}, prev, { model: e.target.value }); });
+            },
+            onKeyDown: function (e) { if (e.key === "Enter") save(); },
+          }),
+          el("button", { style: S.btn, disabled: busy, onClick: save }, busy ? "保存中…" : "保存翻译设置"),
+          saved ? el("span", { style: { fontSize: 12, opacity: 0.7, alignSelf: "center" } }, "已保存") : null
+        )
+      );
+    }
+
+    function renderSettingsTab() {
+      if (available === false) {
+        return el("div", { style: S.empty },
+          (settings && settings.error) || "airss 数据库还没生成（rss.db 不存在）。");
+      }
+      if (!settings) return el("div", { style: S.empty }, "加载中…");
+      if (!settings.available) {
+        return el("div", { style: S.empty },
+          el("div", null, settings.error || "全局设置暂时读不到，稍后刷新重试。"),
+          el("div", { style: { marginTop: 10 } },
+            el("button", { style: S.btn, onClick: loadSettings }, "重新加载")
+          ));
+      }
+      return el("div", null,
+        el("div", { style: S.header },
+          el("span", { style: S.title }, "面板设置"),
+          el("span", { style: S.note }, "全局参数，对所有分组与订阅生效"),
+          el("button", { style: S.btn, onClick: loadSettings }, "刷新")
+        ),
+        el("div", { style: S.groupCard },
+          el("div", { style: { fontWeight: 700, fontSize: 15 } }, "全局总结提示词"),
+          el("div", { style: S.note },
+            "对没有分组自定义提示词的分组生效（「总结」页可按分组覆盖）。留空保存 = 清除，回落到内置默认。"),
+          el(PromptEditor, {
+            key: "gp-" + (settings.summary_prompt ? "set" : "empty"),
+            draftKey: "global-prompt",
+            initial: settings.summary_prompt || "",
+            placeholder: "留空则使用内置默认提示词（资深资讯编辑日报格式）",
+            saveLabel: "保存全局提示词",
+            onSave: function (text) {
+              return postJSON(API + "/board/summary/global-prompt", { prompt: text })
+                .then(function () { loadSettings(); loadSummary(); });
+            },
+          }),
+          settings.default_summary_prompt ? el("details", { key: "def", style: { marginTop: 4 } },
+            el("summary", { style: { fontSize: 12, cursor: "pointer", opacity: 0.75 } }, "查看内置默认提示词"),
+            el("pre", {
+              style: {
+                whiteSpace: "pre-wrap", fontSize: 12, lineHeight: 1.6, opacity: 0.8,
+                border: "1px solid rgba(127,127,127,.3)", borderRadius: 8, padding: 10, marginTop: 6,
+              },
+            }, settings.default_summary_prompt)
+          ) : null
+        ),
+        el(TranslateSettingsCard, {
+          key: "tr-" + JSON.stringify(settings.translate || {}),
+          settings: settings.translate,
+        })
+      );
+    }
+
     function renderSummaryTab() {
       if (available === false) {
         return el("div", { style: S.empty },
@@ -2618,57 +2760,20 @@
       var sourceLabel = { group: "本分组自定义", global: "面板全局", default: "内置默认" };
       var kids = [
         el("div", { key: "groupbar", style: S.header },
-          el("span", { style: S.title }, "总结与分组"),
+          el("span", { style: S.title }, "分组总结"),
           el("span", { style: S.note }, "分组 " + (summary.groups || []).length + " 个"),
-          el("button", { style: S.btn, onClick: beginAddGroup }, "添加分组"),
           el("button", { style: S.btn, onClick: refreshConfig }, "刷新")
         ),
-        groupAdd ? el("div", { key: "addgroup", style: S.groupCard },
-          el("div", { style: { fontWeight: 700 } }, "新建分组"),
-          el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-            el("input", {
-              style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
-              value: groupNew, placeholder: "分组名称",
-              onChange: function (e) { setGroupNew(e.target.value); },
-            }),
-            el("button", { style: S.btn, onClick: saveNewGroup }, "创建"),
-            el("button", { style: S.btn, onClick: function () { setGroupAdd(false); } }, "取消")
-          )
-        ) : null,
         el("div", { key: "intro", style: Object.assign({}, S.note, { marginBottom: 12 }) },
-          "分组总结沿用 airss 原有机制：分组设了排期时间后，组内「已启用总结」的订阅文章会攒着，" +
-          "到点由 AI 按提示词汇总成一份日报推送；未启用的订阅照常逐条推送。" +
-          "提示词优先级：分组自定义 > 面板全局 > 内置默认。订阅的总结/抓取开关与「订阅源」页同源，任一处修改都会同步。"),
-        el("div", { key: "global", style: S.groupCard },
-          el("div", { style: { fontWeight: 700, fontSize: 15 } }, "面板全局提示词"),
-          el("div", { style: S.note }, "对没有分组自定义提示词的分组生效。留空保存 = 清除，回落到内置默认。"),
-          el(PromptEditor, {
-            key: "gp-" + (summary.global_prompt ? "set" : "empty"),
-            draftKey: "global-prompt",
-            initial: summary.global_prompt || "",
-            placeholder: "留空则使用内置默认提示词（资深资讯编辑日报格式）",
-            saveLabel: "保存全局提示词",
-            onSave: function (text) {
-              return postJSON(API + "/board/summary/global-prompt", { prompt: text })
-                .then(function () { loadSummary(); loadMeta(); });
-            },
-          }),
-          summary.default_prompt ? el("details", { key: "def", style: { marginTop: 4 } },
-            el("summary", { style: { fontSize: 12, cursor: "pointer", opacity: 0.75 } }, "查看内置默认提示词"),
-            el("pre", {
-              style: {
-                whiteSpace: "pre-wrap", fontSize: 12, lineHeight: 1.6, opacity: 0.8,
-                border: "1px solid rgba(127,127,127,.3)", borderRadius: 8, padding: 10, marginTop: 6,
-              },
-            }, summary.default_prompt)
-          ) : null
-        ),
+          "每个分组只配置总结提示词、总结模型与总结时间。" +
+          "分组设了排期时间后，组内「已启用总结」的订阅文章会攒着，到点由 AI 按提示词汇总成一份日报推送；" +
+          "未启用的订阅照常逐条推送。提示词优先级：分组自定义 > 面板全局（「设置」页） > 内置默认。" +
+          "总结模型只覆盖模型名，provider / baseurl / apikey 仍用插件全局配置；留空则跟随全局。" +
+          "分组的增删与改名、组内订阅的总结/抓取开关都在「订阅源」页。"),
       ];
       (summary.groups || []).forEach(function (g) {
-        var schedStateKey = "sched-" + g.id;
         kids.push(el(GroupSummaryCard, {
           key: g.id, group: g, sourceLabel: sourceLabel,
-          schedStateKey: schedStateKey,
         }));
       });
       return el("div", null, kids);
@@ -2683,33 +2788,36 @@
       var schedText = schedSt[0], setSchedText = schedSt[1];
       var schedSavedSt = useState(false);
       var schedSaved = schedSavedSt[0], setSchedSaved = schedSavedSt[1];
+      /* 分组总结模型：留空 = 跟随插件全局配置（只覆盖模型名） */
+      var modelSt = useState(function () {
+        var d = refBox.current["draft:model-" + g.id];
+        return d !== undefined ? d : (g.summary_model || "");
+      });
+      var modelText = modelSt[0], setModelText = modelSt[1];
+      var modelSavedSt = useState(false);
+      var modelSaved = modelSavedSt[0], setModelSaved = modelSavedSt[1];
+
+      function saveGroupModel() {
+        var model = String(modelText || "").trim();
+        requestJSON("PATCH", API + "/board/groups/" + g.id, { summary_model: model })
+          .then(function () {
+            delete refBox.current["draft:model-" + g.id];
+            setModelSaved(true);
+            loadSummary();
+            okMessage(model
+              ? "「" + g.name + "」的总结模型已设为 " + model
+              : "已清除「" + g.name + "」的模型覆盖，回到全局配置");
+          })
+          .catch(function (e) { configMessage("保存总结模型失败：" + e.message); });
+      }
       var enabledCount = (g.subscriptions || []).filter(function (s) { return s.ai_summary_enabled; }).length;
       var subCount = (g.subscriptions || []).length;
-      var nameBlock = groupEdit === g.id
-        ? el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", flex: 1 } },
-            el("input", {
-              style: Object.assign({}, S.input, { flex: 1, minWidth: 180 }),
-              value: groupName,
-              onChange: function (e) { setGroupName(e.target.value); },
-            }),
-            el("button", { style: S.btn, onClick: function () { saveGroupName(g); } }, "保存名称"),
-            el("button", { style: S.btn, onClick: function () { setGroupEdit(null); } }, "取消")
-          )
-        : el("span", { style: { fontWeight: 700, fontSize: 15 } }, g.name);
       return el("div", { style: S.groupCard },
         el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-          nameBlock,
+          el("span", { style: { fontWeight: 700, fontSize: 15 } }, g.name),
           el("span", { style: S.srcBadge }, "提示词来源：" + props.sourceLabel[g.prompt_source || "default"]),
-          el("span", { style: S.note }, "已启用总结 " + enabledCount + " / " + subCount + " 个订阅"),
-          groupEdit !== g.id ? el("button", {
-            style: S.btn, onClick: function () { beginRenameGroup(g); },
-          }, "重命名") : null,
-          groupEdit !== g.id ? el("button", {
-            style: subCount ? Object.assign({}, S.btn, { opacity: 0.45, cursor: "not-allowed" }) : S.dangerBtn,
-            disabled: !!subCount,
-            title: subCount ? "分组内还有订阅，先把订阅移到别的分组再删除" : "删除空分组",
-            onClick: function () { if (!subCount) deleteGroup(g); },
-          }, "删除分组") : null
+          g.summary_model ? el("span", { style: S.badgeSoft }, "模型：" + g.summary_model) : null,
+          el("span", { style: S.note }, "已启用总结 " + enabledCount + " / " + subCount + " 个订阅")
         ),
         el("div", null,
           el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
@@ -2742,6 +2850,24 @@
           )
         ),
         el("div", null,
+          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
+            "总结模型（只覆盖模型名，provider / baseurl / apikey 仍用插件全局配置；留空 = 跟随全局）"),
+          el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            el("input", {
+              style: Object.assign({}, S.input, { flex: 1, minWidth: 220 }),
+              value: modelText, placeholder: "留空跟随全局，例如 gpt-4.1-mini",
+              onChange: function (e) {
+                setModelText(e.target.value);
+                refBox.current["draft:model-" + g.id] = e.target.value;
+                setModelSaved(false);
+              },
+              onKeyDown: function (e) { if (e.key === "Enter") saveGroupModel(); },
+            }),
+            el("button", { style: S.btn, onClick: saveGroupModel }, "保存模型"),
+            modelSaved ? el("span", { style: { fontSize: 12, opacity: 0.7, alignSelf: "center" } }, "已保存") : null
+          )
+        ),
+        el("div", null,
           el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) }, "本分组自定义提示词"),
           el(PromptEditor, {
             key: "grp-" + g.id + "-" + (g.persona_prompt ? "set" : "empty"),
@@ -2758,38 +2884,13 @@
                 .then(function () { loadSummary(); });
             },
           })
-        ),
-        (g.subscriptions || []).length ? el("div", null,
-          el("div", { style: Object.assign({}, S.note, { marginBottom: 4 }) },
-            "组内订阅（总结/抓取开关与「订阅源」页同步）"),
-          el("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
-            (g.subscriptions || []).map(function (s) {
-              var full = subs.filter(function (x) { return x.id === s.id; })[0] || s;
-              return el("div", {
-                key: s.id,
-                style: {
-                  display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap",
-                  padding: "6px 0", borderTop: "1px solid rgba(127,127,127,.16)",
-                },
-              },
-                el("div", { style: { flex: 1, minWidth: 180 } },
-                  el("div", { style: { fontSize: 13, fontWeight: 600 } }, s.name),
-                  el("div", { style: S.note },
-                    "每 " + fmtInterval(full.interval) + " · 上次抓取 " +
-                    (fmtDateValue(full.last_fetch) || "还没抓过") +
-                    (full.stop ? " · 已暂停" : ""))
-                ),
-                switchBtn(full.ai_summary_enabled, "总结", function (e) { onToggleSummary(full, e); }),
-                switchBtn(!full.stop, "抓取", function (e) { onToggleStop(full, e); })
-              );
-            }))
-        ) : null
+        )
       );
     }
 
     /* ---- 页面主体 ---- */
     var tabsBar = el("div", { style: S.tabs },
-      [["board", "展板"], ["subs", "订阅源"], ["summary", "总结"]].map(function (td) {
+      [["board", "展板"], ["subs", "订阅源"], ["summary", "总结"], ["settings", "设置"]].map(function (td) {
         return el("button", {
           key: td[0],
           style: Object.assign({}, S.tab, tab === td[0] ? S.tabOn : null),
@@ -2804,6 +2905,7 @@
 
     var body = tab === "board" ? renderBoardTab()
       : tab === "subs" ? renderSubsTab()
+      : tab === "settings" ? renderSettingsTab()
       : renderSummaryTab();
 
     return el("div", { id: "airss-page", style: S.page },

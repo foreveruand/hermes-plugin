@@ -81,6 +81,14 @@ RSS_GROUP_SCHEMA = _schema(
             "type": "string",
             "description": "Custom system prompt for AI digests generated for this group.",
         },
+        "summary_model": {
+            "type": "string",
+            "description": (
+                "Model override for this group's AI digests. Only the model name is "
+                "overridden; provider/base URL/API key still come from the global config. "
+                "Empty string clears the override."
+            ),
+        },
     },
     required=["action"],
 )
@@ -288,6 +296,7 @@ class AirssToolHandlers:
                         "name": g.name,
                         "schedules": g.schedules,
                         "persona_prompt": g.persona_prompt,
+                        "summary_model": g.summary_model,
                     }
                     for g in groups
                 ],
@@ -297,7 +306,13 @@ class AirssToolHandlers:
             name = kwargs.get("name") or "New Group"
             schedules = kwargs.get("schedules") or []
             persona_prompt = kwargs.get("persona_prompt")
-            new_group = RSSGroup(name=name, schedules=schedules, persona_prompt=persona_prompt)
+            summary_model = kwargs.get("summary_model")
+            new_group = RSSGroup(
+                name=name,
+                schedules=schedules,
+                persona_prompt=persona_prompt,
+                summary_model=(str(summary_model).strip() or None) if summary_model else None,
+            )
             new_id = await self.db.add_group(new_group)
             return {"success": True, "group_id": new_id, "name": name}
 
@@ -314,6 +329,7 @@ class AirssToolHandlers:
                     "name": group.name,
                     "schedules": group.schedules,
                     "persona_prompt": group.persona_prompt,
+                    "summary_model": group.summary_model,
                 },
             }
 
@@ -324,11 +340,21 @@ class AirssToolHandlers:
             if not group:
                 return {"success": False, "error": f"Group {group_id} not found"}
             if "name" in kwargs:
-                group.name = kwargs["name"]
+                name = str(kwargs["name"] or "").strip()
+                if not name:
+                    return {"success": False, "error": "name must not be empty"}
+                if len(name) > 100:
+                    return {"success": False, "error": "name too long (max 100 chars)"}
+                group.name = name
             if "schedules" in kwargs:
                 group.schedules = kwargs["schedules"]
             if "persona_prompt" in kwargs:
                 group.persona_prompt = kwargs["persona_prompt"]
+            if "summary_model" in kwargs:
+                model = str(kwargs["summary_model"] or "").strip()
+                if len(model) > 200:
+                    return {"success": False, "error": "summary_model too long (max 200 chars)"}
+                group.summary_model = model or None
             await self.db.update_group(group)
             return {"success": True, "message": f"Group {group_id} updated"}
 
@@ -337,7 +363,21 @@ class AirssToolHandlers:
                 return {"success": False, "error": "group_id is required"}
             if group_id == 1:
                 return {"success": False, "error": "Cannot delete default group (id=1)"}
-            await self.db.delete_group(group_id)
+            if not await self.db.get_group(group_id):
+                return {"success": False, "error": f"Group {group_id} not found"}
+            subs = await self.db.get_subscriptions_by_group(group_id)
+            if subs:
+                return {
+                    "success": False,
+                    "error": (
+                        f"group still has {len(subs)} subscription(s); "
+                        "move them to another group first"
+                    ),
+                }
+            try:
+                await self.db.delete_group(group_id)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
             return {"success": True, "message": f"Group {group_id} deleted"}
 
         return {"success": False, "error": f"Unknown action {action}"}

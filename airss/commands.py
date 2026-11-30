@@ -109,7 +109,7 @@ class RSSCommandHandlers:
         return f"🔄 全部活跃订阅源抓取完成，共发现 {total_new} 篇新文章。"
 
     async def cmd_rss_group(self, raw_args: str) -> str:
-        """Manage groups: /rssgroup [list|add|del] [args]."""
+        """Manage groups: /rssgroup [list|add|rename|model|del] [args]."""
         parts = raw_args.strip().split(maxsplit=2)
         action = parts[0].lower() if parts else "list"
 
@@ -119,7 +119,10 @@ class RSSCommandHandlers:
             for g in groups:
                 sched = ", ".join(g.schedules) if g.schedules else "无推送时间"
                 prompt_info = " [自定义Prompt]" if g.persona_prompt else ""
-                lines.append(f"• `[ID {g.id}]` **{g.name}** ({sched}){prompt_info}")
+                model_info = f" [模型: {g.summary_model}]" if g.summary_model else ""
+                lines.append(
+                    f"• `[ID {g.id}]` **{g.name}** ({sched}){prompt_info}{model_info}"
+                )
             return "\n".join(lines)
 
         if action == "add":
@@ -132,16 +135,72 @@ class RSSCommandHandlers:
             sched_str = f"（推送时间: {schedules[0]}）" if schedules else ""
             return f"✅ 已添加分组 `[ID {new_id}]` **{name}** {sched_str}"
 
+        if action == "rename":
+            # 与面板「订阅源」「总结」页重命名共用 groups.name 字段和同一套校验。
+            if len(parts) < 3 or not parts[1].isdigit():
+                return "❌ 用法: `/rssgroup rename <分组ID> <新名称>`\n例如: `/rssgroup rename 2 财经日报`"
+            gid = int(parts[1])
+            name = parts[2].strip()
+            if not name:
+                return "❌ 分组名称不能为空"
+            if len(name) > 100:
+                return "❌ 分组名称过长（最多 100 个字符）"
+            group = await self.db.get_group(gid)
+            if not group:
+                return f"⚠️ 未找到 ID 为 {gid} 的分组"
+            old_name = group.name
+            group.name = name
+            await self.db.update_group(group)
+            return f"✏️ 已将分组 `[ID {gid}]` **{old_name}** 重命名为 **{name}**"
+
+        if action == "model":
+            # 分组总结模型覆盖：只换模型名，provider / baseurl / apikey 沿用全局配置。
+            if len(parts) < 2 or not parts[1].isdigit():
+                return (
+                    "❌ 用法: `/rssgroup model <分组ID> <模型名|default>`\n"
+                    "例如: `/rssgroup model 2 gpt-4.1-mini`；用 `default` 清除覆盖"
+                )
+            gid = int(parts[1])
+            model = parts[2].strip() if len(parts) > 2 else ""
+            if model.lower() in ("default", "global", "-"):
+                model = ""
+            if len(model) > 200:
+                return "❌ 模型名过长（最多 200 个字符）"
+            group = await self.db.get_group(gid)
+            if not group:
+                return f"⚠️ 未找到 ID 为 {gid} 的分组"
+            group.summary_model = model or None
+            await self.db.update_group(group)
+            if not model:
+                return f"✅ 已清除分组 `[ID {gid}]` **{group.name}** 的模型覆盖，回到全局配置"
+            return f"✅ 分组 `[ID {gid}]` **{group.name}** 的总结模型已设为 **{model}**"
+
         if action == "del":
             if len(parts) < 2 or not parts[1].isdigit():
                 return "❌ 用法: `/rssgroup del <分组ID>`"
             gid = int(parts[1])
             if gid == 1:
                 return "❌ 不能删除默认分组 (ID 1)"
-            await self.db.delete_group(gid)
-            return f"🗑️ 已成功删除分组 `[ID {gid}]`"
+            group = await self.db.get_group(gid)
+            if not group:
+                return f"⚠️ 未找到 ID 为 {gid} 的分组"
+            subs = await self.db.get_subscriptions_by_group(gid)
+            if subs:
+                return (
+                    f"❌ 分组 `[ID {gid}]` **{group.name}** 还有 {len(subs)} 个订阅，"
+                    "先把它们移到别的分组再删除（在面板「订阅源」页编辑订阅即可改分组）。"
+                )
+            try:
+                await self.db.delete_group(gid)
+            except ValueError as exc:
+                return f"❌ 删除分组失败：{exc}"
+            return f"🗑️ 已成功删除分组 `[ID {gid}]` **{group.name}**"
 
-        return "❌ 支持的子命令: `/rssgroup list`, `/rssgroup add <名称> [时间]`, `/rssgroup del <ID>`"
+        return (
+            "❌ 支持的子命令: `/rssgroup list`, `/rssgroup add <名称> [时间]`, "
+            "`/rssgroup rename <ID> <新名称>`, `/rssgroup model <ID> <模型名|default>`, "
+            "`/rssgroup del <ID>`"
+        )
 
     async def cmd_rss_sub(self, raw_args: str) -> str:
         """Add subscriber: /rsssub <subscription_id> <umo>."""
@@ -180,7 +239,7 @@ def register_all_commands(
         ("rssadd", handlers.cmd_rss_add, "添加新的 RSS 订阅", "<url> [名称]"),
         ("rssdel", handlers.cmd_rss_del, "删除指定的 RSS 订阅", "<id>"),
         ("rssupdate", handlers.cmd_rss_update, "立即更新抓取订阅源", "[id]"),
-        ("rssgroup", handlers.cmd_rss_group, "管理 RSS 分组与摘要计划", "[list|add|del]"),
+        ("rssgroup", handlers.cmd_rss_group, "管理 RSS 分组与摘要计划", "[list|add|rename|model|del]"),
         ("rsssub", handlers.cmd_rss_sub, "绑定订阅接收端", "<订阅ID> <umo>"),
     ]
 

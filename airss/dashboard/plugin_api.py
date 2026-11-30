@@ -28,6 +28,8 @@ visible_in_panel 配置列，同样不碰 articles.is_sent / article_sent。
 
 分组级「不在全部分组展示」是展板设置，存 board_config（键 group_in_all:<id>），
 只影响聚合视图与全局计数，选中该分组时照常显示，不影响抓取与推送。
+「设置」页的全局总结提示词与全局翻译设置（目标语言 / 自动翻译 / 模型）
+同样存 board_config，翻译模型只覆盖模型名，provider 与鉴权仍由宿主决定。
 面板唯一会新增 subscribers 行的是用户明确点击「绑定接收端」：与插件的
 add_subscriber 一致，先给新接收端补 article_sent 历史，再交给 Gateway
 推送，避免绑定瞬间补推整段历史。OPML 导入导出只读写 subscriptions /
@@ -134,13 +136,14 @@ def _ensure_board_table(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    # translate_config：按订阅保存默认目标语言与是否自动翻译。
+    # translate_config：按订阅保存默认目标语言、是否自动翻译与翻译模型。
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS translate_config (
             subscription_id INTEGER PRIMARY KEY,
             target_language TEXT,
             auto_translate BOOLEAN DEFAULT 0,
+            model TEXT,
             created_at TEXT
         )
         """
@@ -190,6 +193,14 @@ def _ensure_board_table(conn: sqlite3.Connection) -> None:
             "ALTER TABLE subscriptions "
             "ADD COLUMN visible_in_panel INTEGER NOT NULL DEFAULT 1"
         )
+    # 老库迁移：translate_config 早期版本没有翻译模型列。
+    tc_cols = [r[1] for r in conn.execute("PRAGMA table_info(translate_config)")]
+    if tc_cols and "model" not in tc_cols:
+        conn.execute("ALTER TABLE translate_config ADD COLUMN model TEXT")
+    # 老库迁移：groups 早期版本没有分组总结模型覆盖列。
+    group_cols = [r[1] for r in conn.execute("PRAGMA table_info(groups)")]
+    if group_cols and "summary_model" not in group_cols:
+        conn.execute("ALTER TABLE groups ADD COLUMN summary_model TEXT DEFAULT NULL")
     conn.commit()
 
 
@@ -1448,6 +1459,15 @@ def _group_update_sets(payload: dict):
             raise HTTPException(status_code=400, detail="prompt too long (max 8000 chars)")
         sets.append("persona_prompt = ?")
         values.append(prompt or None)
+    if "summary_model" in payload:
+        model = payload["summary_model"]
+        if not isinstance(model, str):
+            raise HTTPException(status_code=400, detail="summary_model must be a string")
+        model = model.strip()
+        if len(model) > 200:
+            raise HTTPException(status_code=400, detail="summary_model too long (max 200 chars)")
+        sets.append("summary_model = ?")
+        values.append(model or None)
     if not sets:
         raise HTTPException(status_code=400, detail="no editable fields provided")
     return sets, values
@@ -1585,7 +1605,7 @@ def board_summary_config():
         global_prompt = (_get_board_config(conn, "summary_prompt") or "").strip()
         groups = []
         for r in conn.execute(
-            "SELECT id, name, schedules, persona_prompt FROM groups ORDER BY id"
+            "SELECT id, name, schedules, persona_prompt, summary_model FROM groups ORDER BY id"
         ):
             persona = (r["persona_prompt"] or "").strip()
             subs = [
@@ -1602,6 +1622,7 @@ def board_summary_config():
                     "name": r["name"],
                     "schedules": _schedules_of(r["schedules"]),
                     "persona_prompt": persona,
+                    "summary_model": (r["summary_model"] or "").strip(),
                     "prompt_source": _prompt_source(persona, global_prompt),
                     "subscriptions": subs,
                 }
@@ -1667,6 +1688,100 @@ def board_set_group_schedules(payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail="group_id and schedules are required")
     result = board_update_group(group_id, {"schedules": schedules})
     return {"ok": result["ok"], "schedules": _clean_schedules(schedules)}
+
+
+# ---------------------------------------------------------------------------
+# 面板全局设置（「设置」页）
+#
+# 只放全局参数：总结全局提示词与翻译设置（目标语言 / 自动翻译 / 模型）。
+# 都存 board_config，与 digest.py 读取 summary_prompt 的口径一致。
+# ---------------------------------------------------------------------------
+
+_TRANSLATE_SETTINGS_KEYS = {
+    "target_language": "translate_target_language",
+    "auto_translate": "translate_auto",
+    "model": "translate_model",
+}
+
+
+def _get_translate_settings(conn: sqlite3.Connection) -> dict:
+    """面板全局翻译设置；缺省为 zh-CN、不自动翻译、跟随宿主默认模型。"""
+    language = (_get_board_config(conn, _TRANSLATE_SETTINGS_KEYS["target_language"]) or "").strip()
+    auto = str(_get_board_config(conn, _TRANSLATE_SETTINGS_KEYS["auto_translate"]) or "").strip()
+    model = (_get_board_config(conn, _TRANSLATE_SETTINGS_KEYS["model"]) or "").strip()
+    return {
+        "target_language": language or "zh-CN",
+        "auto_translate": auto in ("1", "true", "True"),
+        "model": model,
+    }
+
+
+@router.get("/board/settings")
+def board_settings():
+    conn = _connect()
+    if conn is None:
+        return {
+            "available": False,
+            "error": "airss 数据库不存在",
+            "summary_prompt": "",
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+            "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
+        }
+    try:
+        return {
+            "available": True,
+            "summary_prompt": (_get_board_config(conn, "summary_prompt") or "").strip(),
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+            "translate": _get_translate_settings(conn),
+        }
+    except sqlite3.Error as exc:
+        return {
+            "available": False,
+            "error": str(exc),
+            "summary_prompt": "",
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+            "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
+        }
+    finally:
+        conn.close()
+
+
+@router.put("/board/settings/translate")
+def board_set_translate_settings(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    language = _clean_target_language(payload.get("target_language", "zh-CN"))
+    auto_translate = payload.get("auto_translate", False)
+    if not isinstance(auto_translate, bool):
+        raise HTTPException(status_code=400, detail="auto_translate must be a boolean")
+    model = payload.get("model", "")
+    if not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="model must be a string")
+    model = model.strip()
+    if len(model) > 200:
+        raise HTTPException(status_code=400, detail="model too long (max 200 chars)")
+
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        _set_board_config(conn, _TRANSLATE_SETTINGS_KEYS["target_language"], language)
+        _set_board_config(
+            conn,
+            _TRANSLATE_SETTINGS_KEYS["auto_translate"],
+            "1" if auto_translate else None,
+        )
+        _set_board_config(conn, _TRANSLATE_SETTINGS_KEYS["model"], model or None)
+        return {
+            "ok": True,
+            "translate": {
+                "target_language": language,
+                "auto_translate": auto_translate,
+                "model": model,
+            },
+        }
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2036,18 +2151,28 @@ def _llm_result_text(result) -> str:
     return str(text)
 
 
-def _call_llm_sync(messages: list, max_tokens: int = _TRANSLATE_MAX_TOKENS) -> str:
+def _call_llm_sync(
+    messages: list, max_tokens: int = _TRANSLATE_MAX_TOKENS, model: Optional[str] = None
+) -> str:
+    """调用宿主 LLM。model 非空时只覆盖模型名，provider 与鉴权仍由宿主决定。
+
+    模型覆盖需要 Hermes 侧开启 plugins.entries.airss.llm.allow_model_override，
+    否则 PluginLlm 会拒绝并把错误抛给调用方（转成 502 提示）。
+    """
     client = _get_llm_client()
     if client is None:
         raise HTTPException(
             status_code=503,
             detail="翻译不可用：Hermes 未提供 agent.plugin_llm（请在 dashboard 进程中使用）",
         )
+    kwargs = {"max_tokens": max_tokens, "timeout": 120.0}
+    if model:
+        kwargs["model"] = model
     try:
         if hasattr(client, "complete"):
-            result = client.complete(messages, max_tokens=max_tokens, timeout=120.0)
+            result = client.complete(messages, **kwargs)
         elif callable(client):
-            result = client(messages=messages, max_tokens=max_tokens, timeout=120.0)
+            result = client(messages=messages, **kwargs)
         else:
             raise TypeError("LLM client has no complete() method")
     except HTTPException:
@@ -2229,6 +2354,8 @@ def translate_article(article_id: int, payload: Optional[dict] = Body(default=No
                 }
         title = row["title"] or ""
         content = row["content"] or ""
+        # 翻译是面板全局设置：模型留空则用宿主默认模型（provider/鉴权不动）。
+        model = (_get_board_config(conn, _TRANSLATE_SETTINGS_KEYS["model"]) or "").strip()
     finally:
         conn.close()
 
@@ -2251,7 +2378,8 @@ def translate_article(article_id: int, payload: Optional[dict] = Body(default=No
                 ),
             },
             {"role": "user", "content": user_prompt},
-        ]
+        ],
+        model=model or None,
     )
     translated_title, translated_content = _parse_translation_payload(raw)
     if not translated_content.strip():
@@ -2366,6 +2494,7 @@ def save_article_notes(article_id: int, payload: dict = Body(...)):
 
 @router.get("/subscriptions/{subscription_id}/translate-config")
 def get_translate_config(subscription_id: int):
+    """旧版按订阅的翻译配置：面板已改用「设置」页的全局翻译设置，这里保留给旧客户端。"""
     conn = _connect()
     if conn is None:
         raise HTTPException(status_code=503, detail="airss 数据库不存在")
@@ -2373,7 +2502,7 @@ def get_translate_config(subscription_id: int):
         if _get_subscription(conn, subscription_id) is None:
             raise HTTPException(status_code=404, detail="subscription not found")
         row = conn.execute(
-            "SELECT target_language, auto_translate FROM translate_config "
+            "SELECT target_language, auto_translate, model FROM translate_config "
             "WHERE subscription_id = ?",
             (subscription_id,),
         ).fetchone()
@@ -2381,6 +2510,7 @@ def get_translate_config(subscription_id: int):
             "subscription_id": subscription_id,
             "target_language": (row["target_language"] if row else None) or "zh-CN",
             "auto_translate": bool(row["auto_translate"]) if row else False,
+            "model": ((row["model"] if row else None) or "").strip(),
             "configured": row is not None,
         }
     finally:
@@ -2395,6 +2525,12 @@ def update_translate_config(subscription_id: int, payload: dict = Body(...)):
     auto_translate = payload.get("auto_translate", False)
     if not isinstance(auto_translate, bool):
         raise HTTPException(status_code=400, detail="auto_translate must be a boolean")
+    model = payload.get("model", "")
+    if not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="model must be a string")
+    model = model.strip()
+    if len(model) > 200:
+        raise HTTPException(status_code=400, detail="model too long (max 200 chars)")
 
     conn = _connect()
     if conn is None:
@@ -2405,14 +2541,21 @@ def update_translate_config(subscription_id: int, payload: dict = Body(...)):
         conn.execute(
             """
             INSERT INTO translate_config
-                (subscription_id, target_language, auto_translate, created_at)
-            VALUES (?, ?, ?, ?)
+                (subscription_id, target_language, auto_translate, model, created_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(subscription_id) DO UPDATE SET
                 target_language = excluded.target_language,
                 auto_translate = excluded.auto_translate,
+                model = excluded.model,
                 created_at = excluded.created_at
             """,
-            (subscription_id, target_language, 1 if auto_translate else 0, _now_iso()),
+            (
+                subscription_id,
+                target_language,
+                1 if auto_translate else 0,
+                model or None,
+                _now_iso(),
+            ),
         )
         conn.commit()
         return {
@@ -2420,6 +2563,7 @@ def update_translate_config(subscription_id: int, payload: dict = Body(...)):
             "subscription_id": subscription_id,
             "target_language": target_language,
             "auto_translate": auto_translate,
+            "model": model,
         }
     finally:
         conn.close()

@@ -86,6 +86,19 @@ class DigestService:
             return persona
         return persona + PURE_INDUCTION_SUFFIX
 
+    async def _get_group_summary_model(self, group_id: int) -> Optional[str]:
+        """分组总结模型覆盖；只覆盖模型名，provider / baseurl / apikey 不动。
+
+        优先级与提示词一致：分组覆盖 > 插件全局配置（ai_provider 的模型段 /
+        ai_model）。都没配置时返回 None，由 _call_llm 走宿主默认模型。
+        """
+        try:
+            group = await self.db.get_group(group_id)
+        except Exception:
+            return None
+        model = (group.summary_model or "").strip() if group else ""
+        return model or None
+
     @staticmethod
     def _truncate(text: str, limit: int) -> str:
         text = re.sub(r"\s+", " ", text or "").strip()
@@ -296,9 +309,18 @@ class DigestService:
         return str(content), (str(finish).strip().lower() if finish else None)
 
     async def _call_llm(
-        self, prompt: str, system_prompt: str, max_tokens: int
+        self,
+        prompt: str,
+        system_prompt: str,
+        max_tokens: int,
+        model_override: Optional[str] = None,
     ) -> Tuple[str, Optional[str]]:
         if self.llm_caller:
+            if model_override:
+                logger.debug(
+                    "llm_caller path ignores group summary model override: %s",
+                    model_override,
+                )
             result = await self.llm_caller(
                 prompt=prompt, system_prompt=system_prompt, max_tokens=max_tokens
             )
@@ -333,6 +355,9 @@ class DigestService:
                     provider = raw_provider
             if raw_model:
                 model = raw_model
+            # 分组级覆盖：只换模型名，provider 与鉴权仍沿用全局配置。
+            if model_override:
+                model = model_override
 
             timeout = float(ai_cfg.get("ai_timeout", 240.0) or 240.0)
 
@@ -404,12 +429,14 @@ class DigestService:
             return self._generate_fallback(trimmed, fallback_msg), len(trimmed)
 
         system_prompt = await self._get_group_system_prompt(group_id)
+        summary_model = await self._get_group_summary_model(group_id)
         logger.debug(
-            "Calling digest LLM: group_id=%s articles=%d prompt_tokens~%d max_output_tokens=%d",
+            "Calling digest LLM: group_id=%s articles=%d prompt_tokens~%d max_output_tokens=%d model=%s",
             group_id,
             len(trimmed),
             self._count_tokens(prompt),
             max_output_tokens,
+            summary_model or "global",
         )
 
         try:
@@ -417,6 +444,7 @@ class DigestService:
                 prompt=prompt,
                 system_prompt=system_prompt,
                 max_tokens=max_output_tokens,
+                model_override=summary_model,
             )
             cleaned = self._clean_digest(digest)
             ok, reason = self.validate_digest(cleaned, finish_reason)
@@ -456,6 +484,7 @@ class DigestService:
             article.id,
         )
         system_prompt = await self._get_group_system_prompt(group_id)
+        summary_model = await self._get_group_summary_model(group_id)
         prompt = (
             "请用简明扼要的 1-2 句话总结以下文章要点：\n\n"
             f"标题: {article.title}\n\n"
@@ -467,6 +496,7 @@ class DigestService:
                 prompt=prompt,
                 system_prompt=system_prompt,
                 max_tokens=500,
+                model_override=summary_model,
             )
             cleaned = self._clean_digest(summary)
             if not cleaned or self._is_truncated(cleaned, finish_reason):

@@ -175,7 +175,8 @@ class Database:
                 name TEXT NOT NULL,
                 schedules TEXT DEFAULT '[]',
                 persona_id TEXT DEFAULT NULL,
-                persona_prompt TEXT DEFAULT NULL
+                persona_prompt TEXT DEFAULT NULL,
+                summary_model TEXT DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS subscribers (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +208,14 @@ class Database:
         )
         if not await cursor.fetchone():
             await conn.execute("ALTER TABLE groups ADD COLUMN persona_prompt TEXT DEFAULT NULL")
+            await conn.commit()
+
+        # 分组总结模型覆盖（只覆盖模型名，provider/鉴权仍走插件全局配置）
+        cursor = await conn.execute(
+            "SELECT name FROM pragma_table_info('groups') WHERE name = 'summary_model'"
+        )
+        if not await cursor.fetchone():
+            await conn.execute("ALTER TABLE groups ADD COLUMN summary_model TEXT DEFAULT NULL")
             await conn.commit()
 
         cursor = await conn.execute(
@@ -664,12 +673,14 @@ class Database:
     async def add_group(self, group: RSSGroup) -> int:
         async with self._acquire() as conn:
             cursor = await conn.execute(
-                "INSERT INTO groups (name, schedules, persona_id, persona_prompt) VALUES (?, ?, ?, ?)",
+                "INSERT INTO groups (name, schedules, persona_id, persona_prompt, summary_model) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     group.name,
                     json.dumps(group.schedules),
                     group.persona_id,
                     group.persona_prompt,
+                    group.summary_model,
                 ),
             )
             await conn.commit()
@@ -686,6 +697,7 @@ class Database:
                     schedules=json.loads(row["schedules"] or "[]"),
                     persona_id=row["persona_id"],
                     persona_prompt=row["persona_prompt"],
+                    summary_model=row["summary_model"],
                 )
             return None
 
@@ -700,6 +712,7 @@ class Database:
                     schedules=json.loads(row["schedules"] or "[]"),
                     persona_id=row["persona_id"],
                     persona_prompt=row["persona_prompt"],
+                    summary_model=row["summary_model"],
                 )
                 for row in rows
             ]
@@ -707,19 +720,38 @@ class Database:
     async def update_group(self, group: RSSGroup) -> None:
         async with self._acquire() as conn:
             await conn.execute(
-                "UPDATE groups SET name = ?, schedules = ?, persona_id = ?, persona_prompt = ? WHERE id = ?",
+                "UPDATE groups SET name = ?, schedules = ?, persona_id = ?, "
+                "persona_prompt = ?, summary_model = ? WHERE id = ?",
                 (
                     group.name,
                     json.dumps(group.schedules),
                     group.persona_id,
                     group.persona_prompt,
+                    group.summary_model,
                     group.id,
                 ),
             )
             await conn.commit()
 
     async def delete_group(self, group_id: int) -> None:
+        """删除分组；默认分组和非空分组拒绝删除。
+
+        这里做硬性校验是为了让工具、斜杠命令和面板共用同一套规则：
+        订阅的 source_group_id 没有外键约束，删掉被引用的分组会留下孤儿订阅。
+        """
+        if group_id == 1:
+            raise ValueError("cannot delete default group (id=1)")
         async with self._acquire() as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) FROM subscriptions WHERE source_group_id = ?",
+                (group_id,),
+            )
+            row = await cursor.fetchone()
+            count = row[0] if row else 0
+            if count:
+                raise ValueError(
+                    f"group {group_id} still has {count} subscription(s); move them first"
+                )
             await conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
             await conn.commit()
 

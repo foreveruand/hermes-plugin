@@ -27,6 +27,18 @@ class _LLMResult:
         self.finish_reason = finish_reason
 
 
+class _FakeFacade:
+    """Records complete kwargs so tests can assert provider/model routing."""
+
+    def __init__(self, text: str = COMPLETE_DIGEST):
+        self.text = text
+        self.calls = []
+
+    async def acomplete(self, **kwargs):
+        self.calls.append(kwargs)
+        return _LLMResult(self.text)
+
+
 def _articles():
     return [
         RSSArticle(
@@ -93,7 +105,6 @@ async def test_generate_digest_mock_llm(tmp_path):
     assert f_count == 2
     assert "未启用 AI 总结或总结失败回退" in fallback_digest
     assert "[Quantum Leap](https://example.com/q1)" in fallback_digest
-
     await db.close()
 
 
@@ -206,3 +217,38 @@ def test_validate_digest_rules():
 
     ok, reason = service.validate_digest("这是一段没有标题也没有列表的长文本" * 20 + "。")
     assert ok is False and reason == "missing digest structure"
+
+
+@pytest.mark.asyncio
+async def test_group_summary_model_overrides_only_model(tmp_path):
+    """分组总结模型只覆盖模型名，provider 仍沿用插件全局配置。"""
+    db = Database(tmp_path / "test_digest_model.db")
+    await db.init_db()
+    group = RSSGroup(id=2, name="Tech Group", summary_model="group-model-x")
+    await db.add_group(group)
+
+    config = AIRSSConfig()
+    config.ai_config["ai_provider"] = "myprov/global-model"
+    facade = _FakeFacade()
+    service = DigestService(db, config, llm_facade=facade)
+
+    await service.generate_digest(_articles(), group_id=2)
+    assert facade.calls[-1]["provider"] == "myprov"
+    assert facade.calls[-1]["model"] == "group-model-x"
+
+    # 清除覆盖后回到全局配置里的模型
+    group = await db.get_group(2)
+    group.summary_model = None
+    await db.update_group(group)
+    await service.generate_digest(_articles(), group_id=2)
+    assert facade.calls[-1]["provider"] == "myprov"
+    assert facade.calls[-1]["model"] == "global-model"
+
+    # 单篇总结同样走分组模型
+    group = await db.get_group(2)
+    group.summary_model = "single-model-y"
+    await db.update_group(group)
+    await service.generate_single_summary(_articles()[0], group_id=2)
+    assert facade.calls[-1]["model"] == "single-model-y"
+
+    await db.close()
