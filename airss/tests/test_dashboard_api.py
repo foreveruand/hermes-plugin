@@ -1340,3 +1340,44 @@ def test_long_subscription_url_is_accepted(api, tmp_path):
         api.board_create_subscription({"url": too_long, "name": "超长"})
     assert exc.value.status_code == 400
     assert "max" in exc.value.detail
+
+
+def test_duplicate_articles_hidden_from_lists_but_listed_in_detail(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    # 先走一次面板连接，让 _ensure_board_table 给旧库补上 duplicate_of。
+    bootstrap = api._connect()
+    bootstrap.close()
+
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO subscriptions (id, name, url, source_group_id) "
+        "VALUES (3, '镜像源', 'https://example.com/feed2.xml', 2)"
+    )
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, link, ai_filter_result, duplicate_of) "
+        "VALUES (3, '重复文章', 'https://example.com/dup', 1, 2)"
+    )
+    conn.commit()
+    conn.close()
+
+    meta = api.board_meta()
+    assert meta["counts"]["total"] == 2
+    assert meta["counts"]["unread"] == 1
+    assert meta["counts"]["filtered"] == 0
+
+    everything = api.board_items(view="all")
+    assert everything["total"] == 2
+    assert all(item["id"] != 3 for item in everything["items"])
+
+    filtered = api.board_items(view="filtered")
+    assert filtered["total"] == 0
+
+    canonical = api.board_item_detail(2)
+    assert [d["id"] for d in canonical["duplicates"]] == [3]
+    assert canonical["duplicates"][0]["subscription_name"] == "镜像源"
+
+    duplicate = api.board_item_detail(3)
+    assert duplicate["duplicate_of"] == 2
+    assert duplicate["duplicate_of_article"]["id"] == 2

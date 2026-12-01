@@ -52,6 +52,8 @@ class RSSSubscription:
     ai_filter_ref_count: int = 0  # 参考文章数量，0 = 用全局默认
     enable_proxy: bool = False
     stop: bool = False
+    # 只控制展板是否可见；不影响抓取、推送与判重。
+    visible_in_panel: bool = True
 
     # Internal tracking
     error_count: int = 0
@@ -77,6 +79,8 @@ class RSSArticle:
     image_urls: List[str] = field(default_factory=list)
     ai_filter_result: Optional[bool] = None
     ai_filter_checked_at: Optional[datetime] = None
+    # 入库时判定为跨订阅重复：指向保留文章的 id。
+    duplicate_of: Optional[int] = None
 
 
 @dataclass

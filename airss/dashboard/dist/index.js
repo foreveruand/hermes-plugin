@@ -88,6 +88,13 @@
     return String(t).replace("T", " ").slice(0, 16);
   }
 
+  /* 阅读时长：按正文纯文本估算，中文约 400 字/分钟 */
+  function readingMinutes(html) {
+    var text = String(html || "").replace(/<[^>]*>/g, "").replace(/\s+/g, "");
+    if (!text) return 0;
+    return Math.max(1, Math.round(text.length / 400));
+  }
+
   function fmtDateValue(value) {
     if (!value) return "";
     return String(value).replace("T", " ").slice(0, 16);
@@ -257,15 +264,163 @@
       fontSize: 11, padding: "1px 7px", borderRadius: 999,
       background: "rgba(80,140,220,.18)", border: "1px solid rgba(80,140,220,.55)",
     },
-    overlayBg: {
-      position: "fixed", inset: 0, background: "rgba(0,0,0,.55)", zIndex: 999,
+    /* 文章阅读页：仍是居中的悬浮窗，内部工具栏 + 单列正文 */
+    readerOverlay: {
+      position: "fixed", inset: 0, zIndex: 999,
+      background: "rgba(0,0,0,.55)",
       display: "flex", alignItems: "flex-start", justifyContent: "center",
-      overflowY: "auto", padding: "24px 12px",
+      padding: "24px 12px",
     },
-    panel: {
-      background: "var(--background, #1c1c1e)", color: "inherit", borderRadius: 12,
-      maxWidth: 760, width: "100%", padding: "20px 22px",
-      boxShadow: "0 12px 40px rgba(0,0,0,.45)",
+    readerPanel: {
+      width: "100%", maxWidth: 760, maxHeight: "calc(100vh - 48px)",
+      display: "flex", flexDirection: "column", overflow: "hidden",
+      background: "var(--background, #1c1c1e)", color: "inherit",
+      borderRadius: 12, boxShadow: "0 18px 50px rgba(0,0,0,.5)",
+    },
+    readerBar: {
+      display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap",
+      minHeight: 52, padding: "6px 12px", flexShrink: 0, position: "relative", zIndex: 20,
+      borderBottom: "1px solid rgba(127,127,127,.22)",
+    },
+    readerBarLeft: { display: "flex", alignItems: "center", gap: 4, minWidth: 0 },
+    readerBarRight: {
+      display: "flex", alignItems: "center", gap: 4, marginLeft: "auto",
+      flexWrap: "wrap", justifyContent: "flex-end",
+    },
+    readerIcon: {
+      width: 30, height: 30, padding: 0, flexShrink: 0, cursor: "pointer",
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      borderRadius: 8, border: "1px solid transparent",
+      background: "transparent", color: "inherit", opacity: 0.72,
+    },
+    readerSource: {
+      display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0,
+      maxWidth: 220, marginLeft: 4, fontSize: 12.5,
+    },
+    readerFav: {
+      width: 17, height: 17, borderRadius: 5, flexShrink: 0,
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      fontSize: 9.5, fontWeight: 700,
+      background: "rgba(91,141,239,.20)", color: "rgba(170,196,250,.95)",
+      border: "1px solid rgba(91,141,239,.32)",
+    },
+    readerSrcName: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+    readerSep: {
+      width: 1, height: 18, margin: "0 4px", flexShrink: 0,
+      background: "rgba(127,127,127,.3)",
+    },
+    langWrap: { position: "relative", display: "inline-flex", flexShrink: 0 },
+    langPill: {
+      display: "inline-flex", alignItems: "center", gap: 6, height: 30,
+      padding: "0 9px", borderRadius: 8, cursor: "pointer", flexShrink: 0,
+      border: "1px solid rgba(127,127,127,.4)", background: "transparent",
+      color: "inherit", fontSize: 12.5,
+    },
+    langGlyph: {
+      fontSize: 10.5, lineHeight: 1.2, padding: "1px 4px", borderRadius: 4,
+      background: "rgba(91,141,239,.2)", color: "rgba(160,190,245,.95)",
+    },
+    langPop: {
+      position: "absolute", right: 0, top: "calc(100% + 8px)", zIndex: 30,
+      width: 230, padding: 12, borderRadius: 10,
+      display: "flex", flexDirection: "column", gap: 8,
+      background: "var(--background, #1c1c1e)",
+      border: "1px solid rgba(127,127,127,.4)",
+      boxShadow: "0 18px 40px rgba(0,0,0,.45)",
+    },
+    langPopMask: { position: "fixed", inset: 0, zIndex: 10, background: "transparent" },
+    langPopLabel: { fontSize: 11.5, opacity: 0.6 },
+    langSelect: {
+      width: "100%", padding: "6px 8px", borderRadius: 8, fontSize: 13,
+      background: "transparent", color: "inherit",
+      border: "1px solid rgba(127,127,127,.4)",
+    },
+    langGo: {
+      padding: "6px 10px", borderRadius: 8, fontSize: 13, cursor: "pointer",
+      border: "1px solid rgba(91,141,239,.55)",
+      background: "rgba(91,141,239,.18)", color: "inherit",
+    },
+    langGhost: {
+      padding: "4px 6px", borderRadius: 7, fontSize: 12, cursor: "pointer",
+      border: "1px solid transparent", background: "transparent",
+      color: "inherit", opacity: 0.75, textAlign: "left",
+    },
+    readerScroll: {
+      flex: "1 1 auto", minHeight: 0, overflowY: "auto", overflowX: "hidden", padding: "0 16px",
+      WebkitOverflowScrolling: "touch", scrollbarWidth: "thin",
+    },
+    readerDoc: { maxWidth: 700, margin: "0 auto", padding: "30px 16px 64px", boxSizing: "border-box" },
+    readerHead: { display: "flex", flexDirection: "column", gap: 10 },
+    readerByline: {
+      display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
+      fontSize: 12,
+    },
+    readerMeta: { opacity: 0.62 },
+    readerTitle: {
+      margin: 0, fontSize: 27, lineHeight: 1.42, fontWeight: 700, letterSpacing: ".01em",
+    },
+    readerRule: { height: 1, margin: "18px 0 20px", background: "rgba(127,127,127,.24)" },
+    trStatus: {
+      display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap",
+      fontSize: 12, color: "rgba(120,190,150,.95)",
+    },
+    trDot: { width: 6, height: 6, borderRadius: "50%", background: "#57b98a", flexShrink: 0 },
+    trLink: {
+      padding: 0, border: 0, background: "transparent", color: "inherit",
+      opacity: 0.65, fontSize: 12, cursor: "pointer", textDecoration: "underline",
+    },
+    trErr: {
+      padding: "6px 10px", borderRadius: 8, fontSize: 12,
+      border: "1px solid rgba(200,60,60,.45)", background: "rgba(200,60,60,.12)",
+    },
+    readerBody: { fontSize: 15.5, lineHeight: 1.85, wordBreak: "break-word" },
+    readerMuted: { marginTop: 18, fontSize: 14, opacity: 0.66 },
+    readerSection: { marginTop: 16 },
+    readerNotes: {
+      marginTop: 28, padding: "12px 14px", borderRadius: 10,
+      border: "1px solid rgba(127,127,127,.26)",
+      borderLeft: "2px solid rgba(87,185,138,.5)",
+      background: "rgba(127,127,127,.06)",
+    },
+    notesHead: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 },
+    notesTitle: { fontSize: 12.5, fontWeight: 600 },
+    notesText: { marginTop: 6, fontSize: 13.5, lineHeight: 1.7, opacity: 0.86, whiteSpace: "pre-wrap" },
+    notesEmpty: { marginTop: 5, fontSize: 12.5, opacity: 0.45 },
+    readerFoot: {
+      display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap",
+      marginTop: 22, fontSize: 12.5,
+    },
+    footLink: {
+      display: "inline-flex", alignItems: "center", gap: 5, padding: 0, border: 0,
+      background: "transparent", color: "inherit", opacity: 0.72,
+      fontSize: 12.5, cursor: "pointer", textDecoration: "none",
+    },
+    readerNavs: { display: "flex", gap: 10, marginTop: 18 },
+    readerBottom: {
+      display: "flex", alignItems: "center", gap: 4, flexShrink: 0,
+      padding: "4px 8px max(4px, env(safe-area-inset-bottom))",
+      borderTop: "1px solid rgba(127,127,127,.22)",
+      background: "var(--background, #1c1c1e)",
+    },
+    readerBottomActs: {
+      display: "flex", alignItems: "center", justifyContent: "space-around",
+      flex: 1, minWidth: 0,
+    },
+    readerNav: {
+      flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3,
+      padding: "10px 12px", borderRadius: 10, textAlign: "left", cursor: "pointer",
+      border: "1px solid rgba(127,127,127,.28)", background: "transparent", color: "inherit",
+    },
+    readerNavNext: { alignItems: "flex-end", textAlign: "right" },
+    readerNavOff: { opacity: 0.35, cursor: "default" },
+    readerNavLabel: { display: "flex", alignItems: "center", gap: 4, fontSize: 11, opacity: 0.55 },
+    readerNavTitle: {
+      maxWidth: "100%", fontSize: 13, overflow: "hidden",
+      textOverflow: "ellipsis", whiteSpace: "nowrap",
+    },
+    readerOther: {
+      marginTop: 28, paddingTop: 18,
+      borderTop: "1px solid rgba(127,127,127,.2)",
     },
     empty: { padding: "48px 16px", textAlign: "center", opacity: 0.75, fontSize: 14 },
     errorNote: {
@@ -367,12 +522,6 @@
       fontSize: 11, padding: "1px 7px", borderRadius: 999,
       background: "rgba(60,160,80,.20)", border: "1px solid rgba(60,160,80,.60)",
     },
-    sectionBox: {
-      marginTop: 14, padding: "10px 12px", borderRadius: 10,
-      border: "1px solid rgba(127,127,127,.3)",
-      display: "flex", flexDirection: "column", gap: 8,
-    },
-    sectionTitle: { fontSize: 13, fontWeight: 700 },
     smallSelect: {
       padding: "4px 8px", borderRadius: 8, fontSize: 13,
       background: "transparent", color: "inherit",
@@ -481,6 +630,33 @@
     },
   };
 
+  /* 正文阅读样式：文章 HTML 是 sanitize 后直接 innerHTML 的，这里统一图片、
+   * 引用、代码块等元素的排版；只作用于详情页正文容器。 */
+  var READER_CSS = [
+    ".airss-reader-body > :first-child{margin-top:0}",
+    ".airss-reader-body p{margin:0 0 1em}",
+    ".airss-reader-body img{max-width:100%!important;height:auto!important;display:block;margin:14px auto;border-radius:8px}",
+    ".airss-reader-body iframe,.airss-reader-body video{max-width:100%}",
+    ".airss-reader-body h1,.airss-reader-body h2,.airss-reader-body h3,.airss-reader-body h4{line-height:1.5;margin:1.6em 0 .6em}",
+    ".airss-reader-body a{color:inherit;text-decoration:underline;text-decoration-color:rgba(127,127,127,.55);text-underline-offset:2px}",
+    ".airss-reader-body blockquote{margin:1.2em 0;padding:.2em 0 .2em 14px;border-left:2px solid rgba(127,127,127,.45);opacity:.86}",
+    ".airss-reader-body pre{overflow-x:auto;padding:12px;border-radius:8px;background:rgba(127,127,127,.12);font-size:13px;line-height:1.6}",
+    ".airss-reader-body code{font-size:.92em}",
+    ".airss-reader-body table{display:block;max-width:100%;overflow-x:auto}",
+    ".airss-reader-body figure{margin:1.2em 0}",
+    ".airss-reader-body figcaption{margin-top:6px;font-size:12px;opacity:.6;text-align:center}",
+    ".airss-reader-body hr{border:0;border-top:1px solid rgba(127,127,127,.3);margin:24px 0}",
+  ].join("\n");
+
+  (function injectReaderCSS() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("airss-reader-css")) return;
+    var tag = document.createElement("style");
+    tag.id = "airss-reader-css";
+    tag.textContent = READER_CSS;
+    (document.head || document.body).appendChild(tag);
+  })();
+
   var VIEW_MODES = [["list", "列表"], ["card", "卡片"], ["magazine", "杂志"]];
 
   /* 三个视图的线性图标（16×16，跟随 currentColor） */
@@ -570,6 +746,29 @@
     ],
     chevron: [
       ["polyline", { points: "6 9 12 15 18 9" }],
+    ],
+    back: [
+      ["path", { d: "M19 12H5" }],
+      ["path", { d: "M12 19l-7-7 7-7" }],
+    ],
+    prev: [
+      ["path", { d: "M15 5l-7 7 7 7" }],
+    ],
+    next: [
+      ["path", { d: "M9 5l7 7-7 7" }],
+    ],
+    note: [
+      ["path", { d: "M4 20h4L20 8l-4-4L4 16v4z" }],
+      ["path", { d: "M14 6l4 4" }],
+    ],
+    close: [
+      ["path", { d: "M6 6l12 12" }],
+      ["path", { d: "M18 6L6 18" }],
+    ],
+    external: [
+      ["path", { d: "M14 4h6v6" }],
+      ["path", { d: "M20 4l-9 9" }],
+      ["path", { d: "M18 14v5.5a.5.5 0 0 1-.5.5h-13a.5.5 0 0 1-.5-.5v-13a.5.5 0 0 1 .5-.5H10" }],
     ],
   };
 
@@ -902,59 +1101,30 @@
     );
   }
 
-  /* 翻译面板：语言选择 + 触发翻译 + 原文/译文切换 */
-  function TranslatePanel(props) {
-    var opts = LANGUAGES.slice();
-    var has = false;
-    for (var i = 0; i < opts.length; i++) if (opts[i][0] === props.lang) has = true;
-    if (!has && props.lang) opts.unshift([props.lang, props.lang]);
-    return el("div", { style: S.sectionBox },
-      el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-        el("span", { style: S.sectionTitle }, "翻译"),
-        el("select", {
-          style: S.smallSelect, value: props.lang,
-          onChange: function (e) { props.onLangChange(e.target.value); },
-          disabled: props.busy,
-        }, opts.map(function (l) {
-          return el("option", { key: l[0], value: l[0] }, l[1]);
-        })),
-        el("button", {
-          style: S.btn, disabled: props.busy,
-          onClick: function () { props.onTranslate(props.lang); },
-        }, props.busy ? "翻译中…" : "翻译本文"),
-        props.result ? el("button", {
-          style: S.btn,
-          onClick: props.onToggleOriginal,
-        }, props.showOriginal ? "查看译文" : "查看原文") : null,
-        props.result ? el("span", { style: S.badgeTrans },
-          (props.result.cached ? "已缓存 · " : "已翻译 · ") + langLabel(props.result.target_language || props.lang)) : null
-      ),
-      props.error ? el("div", { style: S.errorNote }, props.error) : null
-    );
-  }
-
-  /* 注解编辑器（文章弹层内展开） */
+  /* 注解编辑器（阅读页末尾，有内容才展开） */
   function NotesEditor(props) {
     if (!props.open) {
-      return el("div", { style: S.sectionBox },
-        el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-          el("span", { style: S.sectionTitle }, "我的注解"),
-          el("button", { style: S.btn, onClick: props.onToggle },
-            props.hasNote ? "查看 / 编辑注解" : "添加注解"),
-          props.savedAt ? el("span", { style: S.badgeSoft }, "已保存") : null
+      return el("div", { style: S.readerNotes },
+        el("div", { style: S.notesHead },
+          el("span", { style: S.notesTitle }, "我的注解"),
+          el("button", {
+            style: S.footLink, onClick: props.onToggle,
+          }, props.hasNote ? "编辑" : "添加注解")
         ),
-        props.hasNote ? el("div", { style: { fontSize: 13, lineHeight: 1.6, opacity: 0.85 } },
-          props.text.length > 180 ? props.text.slice(0, 180) + "…" : props.text) : null
+        props.hasNote
+          ? el("div", { style: S.notesText },
+              props.text.length > 600 ? props.text.slice(0, 600) + "…" : props.text)
+          : el("div", { style: S.notesEmpty }, "写点什么，例如为什么收藏、待跟进的事项…")
       );
     }
-    return el("div", { style: S.sectionBox },
-      el("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-        el("span", { style: S.sectionTitle }, "我的注解"),
-        el("span", { style: S.note }, "Ctrl/⌘ + Enter 保存")
+    return el("div", { style: S.readerNotes },
+      el("div", { style: S.notesHead },
+        el("span", { style: S.notesTitle }, "我的注解"),
+        el("span", { style: { fontSize: 11.5, opacity: 0.55 } }, "Ctrl/⌘ + Enter 保存")
       ),
       el("textarea", {
-        style: Object.assign({}, S.textarea, { minHeight: 96 }),
-        value: props.text,
+        style: Object.assign({}, S.textarea, { minHeight: 110, marginTop: 8, background: "transparent" }),
+        value: props.text, "aria-label": "我的注解",
         placeholder: "写点什么，例如为什么收藏、待跟进的事项…",
         autoFocus: true,
         onChange: function (e) { props.onChange(e.target.value); },
@@ -965,7 +1135,7 @@
           }
         },
       }),
-      el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+      el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 } },
         el("button", { style: S.btn, disabled: props.busy, onClick: props.onSave },
           props.busy ? "保存中…" : "保存注解"),
         el("button", { style: S.btn, disabled: props.busy, onClick: props.onClear }, "删除注解"),
@@ -974,11 +1144,12 @@
     );
   }
 
-  /* 文章阅读弹层：正文 + 翻译 + 注解 + 上下篇 */
+  /* 文章阅读页：顶部固定工具栏 + 单列正文，翻译/注解收进阅读流 */
   function ArticleOverlay(props) {
     var current = props.current;
     var detail = props.detail && props.detail.id === current.id ? props.detail : current;
     var detailLoaded = !!(props.detail && props.detail.id === current.id);
+    var isMobile = useIsMobile();
 
     var langState = useState(props.defaultLang || "zh-CN");
     var lang = langState[0], setLang = langState[1];
@@ -995,6 +1166,9 @@
     var showOriginal = origState[0], setShowOriginal = origState[1];
     var playState = useState(false);
     var showPlayer = playState[0], setShowPlayer = playState[1];
+    var langOpenState = useState(false);
+    var langOpen = langOpenState[0], setLangOpen = langOpenState[1];
+    var notesRef = useState(function () { return { current: null }; })[0];
 
     var notesCacheItem = (props.notesCache && props.notesCache[current.id]) || null;
     var noteTextState = useState(notesCacheItem ? (notesCacheItem.note_text || "") : "");
@@ -1063,8 +1237,26 @@
       saveNote();
     }
 
+    /* 注解开关：打开时把编辑区滚进视野，按 N 不会看起来没反应 */
+    function toggleNotes(open) {
+      var next = open === undefined ? !noteOpen : !!open;
+      setNoteOpen(next);
+      if (next) {
+        window.setTimeout(function () {
+          var node = notesRef.current;
+          if (node && node.scrollIntoView) {
+            node.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }, 80);
+      }
+    }
+
     box.current.translate = function () { doTranslate(lang); };
-    box.current.toggleNotes = function () { setNoteOpen(function (v) { return !v; }); };
+    box.current.toggleNotes = function () { toggleNotes(); };
+    box.current.escape = function () {
+      if (langOpen) { setLangOpen(false); return; }
+      props.onClose();
+    };
 
     useEffect(function () {
       var cached = props.notesCache && props.notesCache[current.id];
@@ -1101,8 +1293,9 @@
       function onKey(e) {
         if (isTypingTarget(e.target)) return;
         var k = String(e.key || "").toLowerCase();
-        if (k === "escape") props.onClose();
-        else if (k === "t") box.current.translate && box.current.translate();
+        if (k === "escape") {
+          if (box.current.escape) box.current.escape(); else props.onClose();
+        } else if (k === "t") box.current.translate && box.current.translate();
         else if (k === "n") box.current.toggleNotes && box.current.toggleNotes();
       }
       window.addEventListener("keydown", onKey);
@@ -1117,37 +1310,113 @@
     var content = "";
     if (showingTr) content = tr.translated_content || "";
     else if (detailLoaded) content = detail.content || "";
+    var minutes = content ? readingMinutes(content) : 0;
 
-    var kids = [
-      el("div", {
-        key: "hd",
-        style: { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" },
+    function meta(text, key) {
+      return el("span", { key: key, style: S.readerMeta }, text);
+    }
+
+    function iconButton(name, title, onClick, size) {
+      return el("button", {
+        style: S.readerIcon, onClick: onClick,
+        title: title, "aria-label": title,
+      }, articleIcon(name, { size: size || 15 }));
+    }
+
+    /* 顶栏「译」按钮：语言的浮层，替代原来常驻的翻译大盒子 */
+    var langOpts = LANGUAGES.slice();
+    var langHas = false;
+    for (var li = 0; li < langOpts.length; li++) if (langOpts[li][0] === lang) langHas = true;
+    if (!langHas && lang) langOpts.unshift([lang, lang]);
+
+    var translateControl = el("div", { style: S.langWrap },
+      el("button", {
+        style: S.langPill,
+        onClick: function () { setLangOpen(function (v) { return !v; }); },
+        title: "翻译",
       },
-        el("h2", { style: { fontSize: 19, lineHeight: 1.45, margin: 0 } }, title),
-        el("div", { style: { display: "flex", gap: 6, flexShrink: 0 } },
-          props.onPrev ? el("button", {
-            style: S.btn, onClick: props.onPrev, title: "上一篇（K）",
-          }, "上一页") : null,
-          props.onNext ? el("button", {
-            style: S.btn, onClick: props.onNext, title: "下一篇（J）",
-          }, "下一页") : null,
-          el("button", { style: S.btn, onClick: props.onClose }, "关闭")
-        )
+        el("span", { style: S.langGlyph }, "译"),
+        isMobile ? null : el("span", null, langLabel(lang) || lang),
+        articleIcon("chevron", { size: 12 })
       ),
-      el("div", { key: "mt", style: Object.assign({}, S.metaLine, { marginTop: 8 }) },
-        el("span", null, detail.subscription_name || ""),
-        detail.author ? el("span", null, detail.author) : null,
-        el("span", null, fmtTime(detail)),
-        detail.ai_filter_result === 1 ? el("span", { style: S.aiBadge }, "AI 已过滤") : null,
-        showingTr ? el("span", { style: S.badgeTrans }, "译文 · " + langLabel(tr.target_language || lang)) : null,
-        noteText ? el("span", { style: S.badgeSoft }, "有注解") : null
+      langOpen ? el("div", {
+        style: S.langPop,
+        onClick: function (e) { e.stopPropagation(); },
+      },
+        el("div", { style: S.langPopLabel }, "翻译为"),
+        el("select", {
+          style: S.langSelect, value: lang, "aria-label": "翻译语言",
+          onChange: function (e) {
+            var v = e.target.value;
+            setLang(v);
+            if (props.onLangChange) props.onLangChange(v);
+          },
+        }, langOpts.map(function (l) {
+          return el("option", { key: l[0], value: l[0] }, l[1]);
+        })),
+        el("button", {
+          style: S.langGo, disabled: busy,
+          onClick: function () { setLangOpen(false); doTranslate(lang); },
+        }, busy ? "翻译中…" : (tr ? "重新翻译" : "翻译本文")),
+        tr ? el("button", {
+          style: S.langGhost,
+          onClick: function () { setLangOpen(false); setShowOriginal(function (v) { return !v; }); },
+        }, showOriginal ? "查看译文" : "查看原文") : null
+      ) : null
+    );
+
+    /* 译文状态：一条细提示行，不再占正文里的大块位置 */
+    var trStatus = null;
+    if (busy) {
+      trStatus = el("div", { style: S.trStatus },
+        el("span", { style: S.trDot }),
+        "正在翻译…"
+      );
+    } else if (trErr) {
+      trStatus = el("div", { style: S.trErr }, trErr);
+    } else if (tr) {
+      var langName = langLabel(tr.target_language || lang);
+      trStatus = el("div", {
+        style: Object.assign({}, S.trStatus, showOriginal ? { color: "inherit", opacity: 0.7 } : null),
+      },
+        el("span", { style: S.trDot }),
+        el("span", null, (showOriginal ? "正在显示原文" : "正在显示译文") + (langName ? " · " + langName : "")),
+        el("button", {
+          style: S.trLink,
+          onClick: function () { setShowOriginal(function (v) { return !v; }); },
+        }, showOriginal ? "显示译文" : "显示原文"),
+        el("button", {
+          style: S.trLink,
+          onClick: function () { doTranslate(tr.target_language || lang); },
+        }, "重新翻译")
+      );
+    }
+
+    var docKids = [
+      el("div", { key: "head", style: S.readerHead },
+        el("div", { style: S.readerByline },
+          isMobile && detail.subscription_name ? meta(detail.subscription_name, "src") : null,
+          isMobile && detail.subscription_name ? meta("·", "src-d") : null,
+          detail.author ? meta(detail.author, "au") : null,
+          detail.author ? meta("·", "au-d") : null,
+          meta(fmtTime(detail), "tm"),
+          minutes ? meta("·", "tm-d") : null,
+          minutes ? meta("约 " + minutes + " 分钟", "mins") : null,
+          detail.ai_filter_result === 1 ? el("span", { style: S.aiBadge }, "AI 已过滤") : null,
+          noteText ? el("span", { style: S.badgeSoft }, "有注解") : null
+        ),
+        el("h1", {
+          style: Object.assign({}, S.readerTitle, isMobile ? { fontSize: 22 } : null),
+        }, title),
+        trStatus
       ),
+      el("div", { key: "rule", style: S.readerRule }),
     ];
 
     // 视频站条目：用官方嵌入播放器，不直接播放 CDN 视频文件
     var embed = (detail && detail.video_embed) || current.video_embed || "";
     if (embed) {
-      kids.push(el("div", { key: "video", style: { marginTop: 12 } },
+      docKids.push(el("div", { key: "video", style: S.readerSection },
         showPlayer
           ? el("div", null,
               el("div", {
@@ -1156,7 +1425,7 @@
                   gap: 8, marginBottom: 6,
                 },
               },
-                el("span", { style: S.note }, "官方嵌入播放器"),
+                el("span", { style: { fontSize: 12, opacity: 0.6 } }, "官方嵌入播放器"),
                 el("button", {
                   style: S.btn,
                   onClick: function () { setShowPlayer(false); },
@@ -1175,54 +1444,46 @@
                 },
               })
             )
-          : el("div", null,
-              el("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
-                el("button", {
-                  style: Object.assign({}, S.btn, { fontSize: 13 }),
-                  onClick: function () { setShowPlayer(true); },
-                }, "▶ 在面板播放视频"),
-                el(InfoTip, {
-                  text: "使用站方嵌入播放器；无法播放或受地区限制时，点下方「在浏览器打开原文」。",
-                })
-              )
+          : el("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+              el("button", {
+                style: Object.assign({}, S.btn, { fontSize: 13 }),
+                onClick: function () { setShowPlayer(true); },
+              }, "▶ 在面板播放视频"),
+              el(InfoTip, {
+                text: "使用站方嵌入播放器；无法播放或受地区限制时，点下方「在浏览器打开原文」。",
+              })
             )
       ));
     }
 
     if (detailLoaded) {
       if (content) {
-        kids.push(el("div", {
-          key: "ct",
-          style: { marginTop: 14, lineHeight: 1.7, wordBreak: "break-word" },
+        docKids.push(el("div", {
+          key: "ct", className: "airss-reader-body", style: S.readerBody,
           dangerouslySetInnerHTML: { __html: content },
         }));
       } else {
-        kids.push(el("p", { key: "nc", style: { marginTop: 14, opacity: 0.7 } },
+        docKids.push(el("p", { key: "nc", style: S.readerMuted },
           showingTr
             ? "译文为空，试试重新翻译。"
             : "这个源没有给正文，点下方「在浏览器打开原文」看全文。"));
       }
     } else {
-      kids.push(el("p", { key: "ld", style: { marginTop: 14, opacity: 0.7 } }, "正文加载中…"));
+      docKids.push(el("div", {
+        key: "ld", role: "status", "aria-label": "正文加载中",
+        style: { marginTop: 22, display: "flex", flexDirection: "column", gap: 10 },
+      }, [100, 96, 88, 62].map(function (w, i) {
+        return el("div", {
+          key: i,
+          style: { height: 12, width: w + "%", borderRadius: 6, background: "rgba(127,127,127,.14)" },
+        });
+      })));
     }
 
-    kids.push(el(TranslatePanel, {
-      key: "tr",
-      lang: lang,
-      onLangChange: function (v) {
-        setLang(v);
-        if (props.onLangChange) props.onLangChange(v);
-      },
-      onTranslate: doTranslate,
-      busy: busy,
-      error: trErr,
-      result: tr,
-      showOriginal: showOriginal,
-      onToggleOriginal: function () { setShowOriginal(function (v) { return !v; }); },
-    }));
-
-    kids.push(el(NotesEditor, {
-      key: "nt",
+    docKids.push(el("div", {
+      key: "notes",
+      ref: function (node) { notesRef.current = node; },
+    }, el(NotesEditor, {
       open: noteOpen,
       text: noteText,
       busy: noteBusy,
@@ -1231,32 +1492,123 @@
       onChange: setNoteText,
       onSave: saveNote,
       onClear: clearNote,
-      onToggle: function () { setNoteOpen(function (v) { return !v; }); },
-    }));
+      onToggle: function () { toggleNotes(); },
+    })));
     if (noteMsg) {
-      kids.push(el("div", { key: "nm", style: S.note }, noteMsg));
+      docKids.push(el("div", { key: "nm", style: { marginTop: 8, fontSize: 12, opacity: 0.7 } }, noteMsg));
     }
 
-    kids.push(el("div", { key: "fb", style: { marginTop: 16 } },
-      props.renderActions ? props.renderActions(detail) : null));
-    kids.push(el("div", {
-      key: "ft",
-      style: { display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" },
-    },
-      detail.link
-        ? el("a", {
-            href: detail.link, target: "_blank", rel: "noreferrer",
-            style: Object.assign({}, S.btn, { textDecoration: "none", display: "inline-block" }),
-          }, "在浏览器打开原文")
-        : null,
-      el(InfoTip, { text: "快捷键：T 翻译 · N 注解 · J/K 上下篇 · Esc 关闭", label: "快捷键" }),
-      el("button", { style: S.btn, onClick: props.onClose }, "关闭")
+    docKids.push(el("div", { key: "ft", style: S.readerFoot },
+      detail.link ? el("a", {
+        href: detail.link, target: "_blank", rel: "noreferrer",
+        style: S.footLink,
+      }, articleIcon("external", { size: 14 }), "在浏览器打开原文") : null,
+      el(InfoTip, { text: "快捷键：T 翻译 · N 注解 · J/K 上下篇 · Esc 返回", label: "快捷键" })
     ));
 
+    function navCard(dir) {
+      var isPrev = dir < 0;
+      var on = isPrev ? props.onPrev : props.onNext;
+      var label = isPrev ? "上一篇" : "下一篇";
+      var t = isPrev ? props.prevTitle : props.nextTitle;
+      return el("button", {
+        style: Object.assign(
+          {}, S.readerNav, isPrev ? null : S.readerNavNext, on ? null : S.readerNavOff
+        ),
+        disabled: !on,
+        onClick: on || undefined,
+        title: label + (isPrev ? "（K）" : "（J）"),
+      },
+        el("span", { style: S.readerNavLabel },
+          isPrev ? articleIcon("prev", { size: 11 }) : null,
+          label,
+          isPrev ? null : articleIcon("next", { size: 11 })
+        ),
+        el("span", { style: S.readerNavTitle }, t || (isPrev ? "已经是第一篇" : "已经是最后一篇"))
+      );
+    }
+    if (props.onPrev || props.onNext) {
+      docKids.push(el("div", { key: "nav", style: S.readerNavs }, navCard(-1), navCard(1)));
+    }
+
+    // 列表不显示重复；被合并的来源在正文之后列出来。
+    if (detailLoaded && detail.duplicates && detail.duplicates.length) {
+      docKids.push(el("div", { key: "dup", style: S.readerOther },
+        el("div", { style: { fontSize: 12, opacity: 0.55, marginBottom: 8 } },
+          "其他来源（" + detail.duplicates.length + "）"),
+        el("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
+          detail.duplicates.map(function (d) {
+            return el("a", {
+              key: "dup" + d.id,
+              href: d.link || "#",
+              target: "_blank",
+              rel: "noreferrer",
+              style: Object.assign({}, S.footLink, {
+                whiteSpace: "normal", textAlign: "left", textDecoration: "underline",
+              }),
+              onClick: function (e) { e.stopPropagation(); },
+            }, (d.subscription_name || "订阅 " + d.subscription_id) + " · " + (d.title || d.link || ""));
+          })
+        )
+      ));
+    }
+    if (detailLoaded && detail.duplicate_of_article) {
+      var canon = detail.duplicate_of_article;
+      docKids.push(el("div", { key: "dupo", style: { marginTop: 14, fontSize: 12.5, opacity: 0.7 } },
+        "该条重复自：",
+        el("a", {
+          href: canon.link || "#", target: "_blank", rel: "noreferrer",
+          style: { color: "inherit" },
+        }, (canon.subscription_name || "") + " · " + (canon.title || canon.link || ""))
+      ));
+    }
+
     return el("div", {
-      style: S.overlayBg,
+      style: Object.assign({}, S.readerOverlay, isMobile ? { padding: "10px 8px" } : null),
       onClick: function (e) { if (e.target === e.currentTarget) props.onClose(); },
-    }, el("div", { style: S.panel }, kids));
+    },
+      el("div", {
+        style: Object.assign({}, S.readerPanel, isMobile ? {
+          maxHeight: "calc(100vh - 20px)", borderRadius: 10,
+        } : null),
+      },
+        langOpen ? el("div", {
+          key: "mask", style: S.langPopMask,
+          onClick: function () { setLangOpen(false); },
+        }) : null,
+        el("div", { style: S.readerBar },
+          el("div", { style: S.readerBarLeft },
+            iconButton("back", "返回列表（Esc）", props.onClose, 16),
+            detail.subscription_name && !isMobile ? el("span", { style: S.readerSource },
+              el("span", { style: S.readerFav }, (detail.subscription_name || "?").slice(0, 1)),
+              el("span", { style: S.readerSrcName }, detail.subscription_name)
+            ) : null
+          ),
+          el("div", { style: S.readerBarRight },
+            !isMobile && props.onPrev ? iconButton("prev", "上一篇（K）", props.onPrev) : null,
+            !isMobile && props.onNext ? iconButton("next", "下一篇（J）", props.onNext) : null,
+            !isMobile ? el("span", { style: S.readerSep }) : null,
+            translateControl,
+            !isMobile ? iconButton("note", "注解（N）", function () { toggleNotes(); }) : null,
+            !isMobile && props.renderActions ? props.renderActions(detail, { gap: 2 }) : null,
+            iconButton("close", "关闭（Esc）", props.onClose)
+          )
+        ),
+        el("div", { style: S.readerScroll },
+          el("div", {
+            style: Object.assign({}, S.readerDoc, isMobile ? { padding: "20px 4px 48px" } : null),
+          }, docKids)
+        ),
+        isMobile ? el("div", { key: "bottom", style: S.readerBottom },
+          el("div", { style: S.readerBottomActs },
+            props.renderActions ? props.renderActions(detail, {
+              gap: 0, flexWrap: "nowrap", flex: 1, justifyContent: "space-around",
+            }) : null
+          ),
+          iconButton("note", "注解（N）", function () { toggleNotes(); }, 16)
+        ) : null
+      )
+    );
   }
 
   function BoardPage() {
@@ -2596,6 +2948,8 @@
         },
         onPrev: idx > 0 ? function () { navigate(-1); } : null,
         onNext: idx >= 0 && idx < items.length - 1 ? function () { navigate(1); } : null,
+        prevTitle: idx > 0 ? (items[idx - 1].title || "") : "",
+        nextTitle: idx >= 0 && idx < items.length - 1 ? (items[idx + 1].title || "") : "",
         renderActions: actionButtons,
       });
     }

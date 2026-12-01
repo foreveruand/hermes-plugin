@@ -12,6 +12,7 @@ from typing import Any, List, Optional, Tuple
 
 import aiosqlite
 
+from .dedupe import article_keys
 from .models import (
     GLOBAL_CONFIGURABLE_FIELDS,
     RSSArticle,
@@ -190,6 +191,7 @@ class Database:
                         f"ALTER TABLE subscriptions ADD COLUMN {col} {col_def}"
                     )
                     await conn.commit()
+            await self._ensure_article_dedupe_schema(conn)
             self._initialized = True
             return
         await conn.executescript(
@@ -230,6 +232,10 @@ class Database:
                 content_hash TEXT,
                 ai_filter_result INTEGER DEFAULT NULL,
                 ai_filter_checked_at TEXT DEFAULT NULL,
+                link_key TEXT,
+                title_key TEXT,
+                date_key TEXT,
+                duplicate_of INTEGER DEFAULT NULL,
                 UNIQUE(subscription_id, content_hash)
             );
 
@@ -257,6 +263,9 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_articles_subscription ON articles(subscription_id);
             CREATE INDEX IF NOT EXISTS idx_articles_sent ON articles(is_sent);
+            CREATE INDEX IF NOT EXISTS idx_articles_link_key ON articles(link_key);
+            CREATE INDEX IF NOT EXISTS idx_articles_title_key ON articles(title_key, date_key);
+            CREATE INDEX IF NOT EXISTS idx_articles_duplicate_of ON articles(duplicate_of);
             CREATE INDEX IF NOT EXISTS idx_subscribers_subscription ON subscribers(subscription_id);
             CREATE INDEX IF NOT EXISTS idx_article_sent_article ON article_sent(article_id);
             CREATE INDEX IF NOT EXISTS idx_article_sent_subscriber ON article_sent(subscriber_id);
@@ -319,8 +328,65 @@ class Database:
             )
             await conn.commit()
 
+        await self._ensure_article_dedupe_schema(conn)
         self._initialized = True
         logger.info(f"AIRSS database initialized at {self.db_path}")
+
+    async def _ensure_article_dedupe_schema(self, conn: aiosqlite.Connection) -> None:
+        """补齐文章判重列并回填归一化键。
+
+        判重键只回填，不标记历史重复；duplicate_of 只由新的抓取链路写入。
+        """
+        cursor = await conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'articles'"
+        )
+        if not await cursor.fetchone():
+            return
+
+        cursor = await conn.execute("PRAGMA table_info('articles')")
+        columns = {str(row[1]) for row in await cursor.fetchall()}
+        for col, col_def in (
+            ("link_key", "TEXT"),
+            ("title_key", "TEXT"),
+            ("date_key", "TEXT"),
+            ("duplicate_of", "INTEGER DEFAULT NULL"),
+        ):
+            if col not in columns:
+                await conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {col_def}")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_link_key ON articles(link_key)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_title_key ON articles(title_key, date_key)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_duplicate_of ON articles(duplicate_of)"
+        )
+
+        cursor = await conn.execute(
+            "SELECT id, title, link, published_at, fetched_at FROM articles "
+            "WHERE link_key IS NULL OR title_key IS NULL OR date_key IS NULL"
+        )
+        rows = await cursor.fetchall()
+        if rows:
+            updates = []
+            for row in rows:
+                link_key, title_key, date_key = article_keys(
+                    row[1], row[2], row[3], row[4]
+                )
+                updates.append((link_key, title_key, date_key, row[0]))
+            # 连接是 autocommit；显式开事务，避免一万多行逐条 fsync。
+            await conn.execute("BEGIN")
+            try:
+                await conn.executemany(
+                    "UPDATE articles SET link_key = ?, title_key = ?, date_key = ? WHERE id = ?",
+                    updates,
+                )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        await conn.commit()
 
     async def close(self) -> None:
         """Close connection."""
@@ -411,6 +477,9 @@ class Database:
             else 0,
             enable_proxy=bool(row["enable_proxy"]),
             stop=bool(row["stop"]),
+            visible_in_panel=bool(row["visible_in_panel"])
+            if "visible_in_panel" in row.keys()
+            else True,
             error_count=row["error_count"] or 0,
             last_fetch=datetime.fromisoformat(row["last_fetch"])
             if row["last_fetch"]
@@ -492,6 +561,12 @@ class Database:
                 "DELETE FROM translate_config WHERE subscription_id = ?", (sub_id,)
             )
             await conn.execute("DELETE FROM articles WHERE subscription_id = ?", (sub_id,))
+            # 保留文章被删除后，让它的重复文章回到列表，避免永久隐藏。
+            await conn.execute(
+                "UPDATE articles SET duplicate_of = NULL "
+                "WHERE duplicate_of IS NOT NULL "
+                "AND duplicate_of NOT IN (SELECT id FROM articles)"
+            )
             await conn.execute("DELETE FROM subscriptions WHERE id = ?", (sub_id,))
             await conn.commit()
 
@@ -532,19 +607,26 @@ class Database:
             ai_filter_checked_at=datetime.fromisoformat(row["ai_filter_checked_at"])
             if row["ai_filter_checked_at"]
             else None,
+            duplicate_of=int(row["duplicate_of"])
+            if "duplicate_of" in row.keys() and row["duplicate_of"] is not None
+            else None,
         )
 
     async def add_article(self, article: RSSArticle) -> Optional[int]:
         content_hash = self._hash_content(article.guid, article.link)
+        link_key, title_key, date_key = article_keys(
+            article.title, article.link, article.published_at, article.fetched_at
+        )
         async with self._acquire() as conn:
             try:
                 cursor = await conn.execute(
                     """
                     INSERT INTO articles (
                         subscription_id, title, content, link, guid, author,
-                        published_at, fetched_at, is_sent, image_urls, content_hash
+                        published_at, fetched_at, is_sent, image_urls, content_hash,
+                        link_key, title_key, date_key, duplicate_of
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         article.subscription_id,
@@ -558,12 +640,64 @@ class Database:
                         1 if article.is_sent else 0,
                         "|||".join(article.image_urls),
                         content_hash,
+                        link_key,
+                        title_key,
+                        date_key,
+                        article.duplicate_of,
                     ),
                 )
                 await conn.commit()
                 return cursor.lastrowid
             except aiosqlite.IntegrityError:
                 return None
+
+    async def find_duplicate_article(
+        self, article: RSSArticle, incoming_visible: bool = True
+    ) -> Optional[int]:
+        """在其它订阅源里找已存在的同一篇文章，返回保留文章的 id。
+
+        命中条件：同归一化链接，或同归一化标题 + 同发布日期。
+        命中已标记的重复文章时，返回它指向的保留文章，保证 A~B、B~C 时都归到 A。
+        可见订阅不跟隐藏订阅判重，避免被面板看不见的旧订阅抢走卡片。
+        """
+        link_key, title_key, date_key = article_keys(
+            article.title, article.link, article.published_at, article.fetched_at
+        )
+        if not link_key and not (title_key and date_key):
+            return None
+
+        base = (
+            "SELECT COALESCE(a.duplicate_of, a.id) AS canonical FROM articles a "
+            "JOIN subscriptions s ON s.id = a.subscription_id "
+            "WHERE a.subscription_id != ? "
+            "AND (? = 0 OR s.visible_in_panel = 1) "
+        )
+        visibility = 1 if incoming_visible else 0
+        async with self._acquire() as conn:
+            # 分开查同链接和同标题+日期，让两个索引都能命中。
+            if link_key:
+                cursor = await conn.execute(
+                    base + "AND a.link_key = ? ORDER BY a.id ASC LIMIT 1",
+                    (int(article.subscription_id or 0), visibility, link_key),
+                )
+                row = await cursor.fetchone()
+                if row:
+                    return int(row[0])
+            if title_key and date_key:
+                cursor = await conn.execute(
+                    base + "AND a.title_key = ? AND a.date_key = ? "
+                    "ORDER BY a.id ASC LIMIT 1",
+                    (
+                        int(article.subscription_id or 0),
+                        visibility,
+                        title_key,
+                        date_key,
+                    ),
+                )
+                row = await cursor.fetchone()
+                if row:
+                    return int(row[0])
+        return None
 
     async def article_exists(self, subscription_id: int, guid: str, link: str) -> bool:
         content_hash = self._hash_content(guid, link)
@@ -593,6 +727,7 @@ class Database:
                 SELECT * FROM articles
                 WHERE subscription_id = ?
                 AND ai_filter_result IS NULL
+                AND duplicate_of IS NULL
                 AND title IS NOT NULL AND title != ''
                 {exclude_clause}
                 ORDER BY fetched_at DESC, id DESC
@@ -609,6 +744,7 @@ class Database:
                 """
                 SELECT * FROM articles
                 WHERE subscription_id = ? AND is_sent = 0
+                AND duplicate_of IS NULL
                 ORDER BY published_at DESC, fetched_at DESC
                 """,
                 (subscription_id,),
@@ -633,12 +769,14 @@ class Database:
         async with self._acquire() as conn:
             if subscription_id:
                 cursor = await conn.execute(
-                    "SELECT * FROM articles WHERE subscription_id = ? ORDER BY fetched_at DESC LIMIT ?",
+                    "SELECT * FROM articles WHERE subscription_id = ? AND duplicate_of IS NULL "
+                    "ORDER BY fetched_at DESC LIMIT ?",
                     (subscription_id, limit),
                 )
             else:
                 cursor = await conn.execute(
-                    "SELECT * FROM articles ORDER BY fetched_at DESC LIMIT ?",
+                    "SELECT * FROM articles WHERE duplicate_of IS NULL "
+                    "ORDER BY fetched_at DESC LIMIT ?",
                     (limit,),
                 )
             rows = await cursor.fetchall()
@@ -748,6 +886,7 @@ class Database:
                 """
                 SELECT a.* FROM articles a
                 WHERE a.subscription_id = ?
+                AND a.duplicate_of IS NULL
                 AND a.id NOT IN (
                     SELECT article_id FROM article_sent WHERE subscriber_id = ?
                 )
@@ -977,6 +1116,7 @@ class Database:
                 SELECT id, title FROM articles
                 WHERE fetched_at >= ?
                 AND title IS NOT NULL AND title != ''
+                AND duplicate_of IS NULL
                 AND (ai_filter_result IS NULL OR ai_filter_result = 0)
                 {exclude_clause}
                 ORDER BY fetched_at DESC
@@ -1011,6 +1151,7 @@ class Database:
                 JOIN subscriptions s ON s.id = a.subscription_id
                 WHERE s.source_group_id = ?
                 AND a.title IS NOT NULL AND a.title != ''
+                AND a.duplicate_of IS NULL
                 AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0)
                 {exclude_clause}
                 ORDER BY a.fetched_at DESC, a.id DESC
@@ -1217,6 +1358,12 @@ class Database:
                 "DELETE FROM articles WHERE id IN (SELECT id FROM _airss_cleanup_ids)"
             )
             deleted = cursor.rowcount or 0
+            # 保留文章被清理后，让还留着的重复文章回到列表。
+            await conn.execute(
+                "UPDATE articles SET duplicate_of = NULL "
+                "WHERE duplicate_of IS NOT NULL "
+                "AND duplicate_of NOT IN (SELECT id FROM articles)"
+            )
             await conn.execute("DROP TABLE IF EXISTS temp._airss_cleanup_ids")
             await conn.commit()
             return deleted

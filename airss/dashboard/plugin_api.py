@@ -179,6 +179,10 @@ def _ensure_board_table(conn: sqlite3.Connection) -> None:
     cover_cols = [r[1] for r in conn.execute("PRAGMA table_info(article_covers)")]
     if cover_cols and "embed_url" not in cover_cols:
         conn.execute("ALTER TABLE article_covers ADD COLUMN embed_url TEXT")
+    # 老库迁移：articles 早期版本没有 duplicate_of 列（跨订阅判重标记）。
+    article_cols = [r[1] for r in conn.execute("PRAGMA table_info(articles)")]
+    if article_cols and "duplicate_of" not in article_cols:
+        conn.execute("ALTER TABLE articles ADD COLUMN duplicate_of INTEGER DEFAULT NULL")
     # 老库迁移：board_state 早期版本没有 starred 列
     cols = [r[1] for r in conn.execute("PRAGMA table_info(board_state)")]
     if cols and "starred" not in cols:
@@ -622,6 +626,7 @@ def sanitize_html(raw) -> str:
 _ITEM_COLUMNS = """
     a.id, a.subscription_id, a.title, a.link, a.author, a.published_at,
     a.fetched_at, a.is_sent, a.ai_filter_result,
+    a.duplicate_of,
     s.name AS subscription_name, s.source_group_id AS group_id,
     bs.read_at AS board_read_at, bs.feedback AS board_feedback,
     bs.starred AS board_starred,
@@ -774,6 +779,7 @@ def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
         "is_sent": bool(row["is_sent"]),
         "delivered": bool(row["delivered"]) if "delivered" in keys else False,
         "ai_filter_result": row["ai_filter_result"],
+        "duplicate_of": row["duplicate_of"] if "duplicate_of" in keys else None,
         # 推送成功过（article_sent 有任一接收端记录）也算已读；
         # 展板自己的 read_at 只是站内阅读状态，两者取并集。
         "read": (row["board_read_at"] is not None)
@@ -787,6 +793,8 @@ def _filter_clauses(
     view, group_id, subscription_id, q, include_hidden: bool = False, exclude_groups=()
 ):
     clauses, params = [], []
+    # 跨订阅重复的文章只在详情里可见，所有列表（含已过滤）都不显示。
+    clauses.append("a.duplicate_of IS NULL")
     if view == "unread":
         clauses.append("bs.read_at IS NULL")
         # 被 AI 判定重复（过滤）的文章不算未读。
@@ -850,7 +858,7 @@ def board_meta():
         total = conn.execute(
             "SELECT COUNT(*) FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE s.visible_in_panel = 1" + excl_sql,
+            "WHERE s.visible_in_panel = 1 AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
         unread = conn.execute(
@@ -858,6 +866,7 @@ def board_meta():
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+            "AND a.duplicate_of IS NULL "
             "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + excl_sql,
@@ -867,13 +876,15 @@ def board_meta():
             "SELECT COUNT(*) FROM board_state bs "
             "JOIN articles a ON a.id = bs.article_id "
             "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE bs.starred = 1 AND s.visible_in_panel = 1" + excl_sql,
+            "WHERE bs.starred = 1 AND s.visible_in_panel = 1 "
+            "AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
         filtered = conn.execute(
             "SELECT COUNT(*) FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE a.ai_filter_result = 1 AND s.visible_in_panel = 1" + excl_sql,
+            "WHERE a.ai_filter_result = 1 AND s.visible_in_panel = 1 "
+            "AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
         unread_by_sub = {
@@ -883,6 +894,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+                "AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY a.subscription_id"
@@ -895,6 +907,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+                "AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY s.source_group_id"
@@ -1086,6 +1099,46 @@ def board_items(
         conn.close()
 
 
+def _article_brief(conn: sqlite3.Connection, article_id: int) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT a.id, a.title, a.link, a.published_at, s.name AS subscription_name "
+        "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
+        "WHERE a.id = ?",
+        (article_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "title": row["title"] or "",
+        "link": row["link"] or "",
+        "published_at": row["published_at"],
+        "subscription_name": row["subscription_name"] or "",
+    }
+
+
+def _article_duplicates(conn: sqlite3.Connection, article_id: int) -> list:
+    """返回被标记为这篇文章重复的其他来源。"""
+    rows = conn.execute(
+        "SELECT a.id, a.title, a.link, a.published_at, a.subscription_id, "
+        "s.name AS subscription_name "
+        "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
+        "WHERE a.duplicate_of = ? ORDER BY a.id",
+        (article_id,),
+    ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "title": row["title"] or "",
+            "link": row["link"] or "",
+            "published_at": row["published_at"],
+            "subscription_id": row["subscription_id"],
+            "subscription_name": row["subscription_name"] or "",
+        }
+        for row in rows
+    ]
+
+
 @router.get("/board/items/{item_id}")
 def board_item_detail(item_id: int):
     conn = _connect()
@@ -1104,6 +1157,10 @@ def board_item_detail(item_id: int):
         item["has_content"] = bool(row["content"] and str(row["content"]).strip())
         item["content"] = sanitize_html(row["content"])
         item["image_urls"] = image_urls
+        # 重复文章来源只在这里露出来，列表本身不显示重复。
+        item["duplicates"] = _article_duplicates(conn, item_id)
+        if item.get("duplicate_of"):
+            item["duplicate_of_article"] = _article_brief(conn, int(item["duplicate_of"]))
         item["available"] = True
         return item
     finally:
@@ -1261,6 +1318,7 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
+            "AND a.duplicate_of IS NULL "
             "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + (
@@ -1561,6 +1619,11 @@ def board_delete_subscription(sub_id: int):
         conn.execute("DELETE FROM translate_config WHERE subscription_id = ?", (sub_id,))
         conn.execute("DELETE FROM subscribers WHERE subscription_id = ?", (sub_id,))
         conn.execute("DELETE FROM articles WHERE subscription_id = ?", (sub_id,))
+        conn.execute(
+            "UPDATE articles SET duplicate_of = NULL "
+            "WHERE duplicate_of IS NOT NULL "
+            "AND duplicate_of NOT IN (SELECT id FROM articles)"
+        )
         conn.execute("DELETE FROM subscriptions WHERE id = ?", (sub_id,))
         conn.commit()
         return {
@@ -1882,11 +1945,15 @@ def _get_translate_settings(conn: sqlite3.Connection) -> dict:
 # 与 airss/filter.py 的 DEFAULT_FILTER_PROMPT 保持一致（展板进程无法直接 import
 # 插件本体，这里存一份只读副本，仅用于面板展示）。
 DEFAULT_FILTER_PROMPT = (
-    "判断当前 RSS 文章是否与已有文章标题表达同一事件、同一新闻或高度重复主题。\n"
+    "判断每篇当前文章是否需要过滤。\n"
+    "需要过滤 = 与已有文章，或与当前批次中排在前面的当前文章重复，或明确命中附加过滤规则。\n"
+    "当前文章按给定顺序排列；每篇只与已有文章和排在前面的当前文章比较，不要与排在后面的当前文章比较，"
+    "由后面那篇负责判重，这样同一批重复只保留最前面一篇。\n"
     "同一主体但不同事件，以及同一事件的实质性新进展，都不算重复。\n"
-    "逐项判断每篇当前文章是否与任一已有文章重复。返回项的 id 必须是当前文章的 id，"
-    "绝不能使用已有文章的 id。每篇当前文章恰好返回一项。\n"
-    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}，不要解释。'
+    "逐项判断每篇当前文章是否需要过滤。返回项的 id 必须是当前文章的 id，绝不能使用已有文章的 id。"
+    "每篇当前文章恰好返回一项。\n"
+    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}；'
+    "true 表示需要过滤，false 表示保留，不要解释。"
 )
 
 
@@ -2307,6 +2374,7 @@ def _reader_counts(conn: sqlite3.Connection, sub_id: int):
         "SELECT COUNT(*) FROM articles a "
         "LEFT JOIN board_state bs ON bs.article_id = a.id "
         "WHERE a.subscription_id = ? AND bs.read_at IS NULL "
+        "AND a.duplicate_of IS NULL "
         "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
         "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)",
         (sub_id,),
@@ -2384,6 +2452,7 @@ def list_subscriptions(include_hidden: bool = False):
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE bs.read_at IS NULL "
+                "AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
                 + (" AND s.visible_in_panel = 1" if not include_hidden else "")
@@ -2506,6 +2575,8 @@ def list_articles(
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     clauses, params = [], []
+    # 跨订阅重复的文章不在任何列表里显示。
+    clauses.append("a.duplicate_of IS NULL")
     if subscription_id is not None:
         clauses.append("a.subscription_id = ?")
         params.append(subscription_id)

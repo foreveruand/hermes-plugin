@@ -168,3 +168,126 @@ async def test_manual_fetch_request_runs_once(tmp_path):
     assert again["finished_at"] == status["finished_at"]
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cross_subscription_duplicate_marked_not_delivered_or_filtered(tmp_path):
+    db = Database(tmp_path / "dedupe_sched.db")
+    await db.init_db()
+    config = AIRSSConfig()
+
+    class MockFetcher(RSSFetcher):
+        async def fetch_feed(self, url, **kwargs):
+            return FetchResult(
+                success=True,
+                articles=[
+                    RSSArticle(
+                        title="Same Topic",
+                        link="https://example.com/same-post",
+                        guid="same-guid",
+                        content="Same body",
+                    )
+                ],
+            )
+
+    delivered = []
+
+    async def mock_sender(umo, text):
+        delivered.append((umo, text))
+        return True
+
+    class FakeFilter:
+        def __init__(self):
+            self.calls = []
+
+        async def filter_duplicate_articles(self, articles, **kwargs):
+            self.calls.append([a.title for a in articles])
+            return set()
+
+    fake_filter = FakeFilter()
+    scheduler = RSSScheduler(
+        None,
+        db,
+        MockFetcher(),
+        config,
+        delivery=MessageDelivery(platform_sender=mock_sender),
+        filter_service=fake_filter,
+    )
+
+    sub1 = RSSSubscription(name="src-a", url="https://a.example.com/rss.xml", interval=5)
+    sub2 = RSSSubscription(name="src-b", url="https://b.example.com/rss.xml", interval=5)
+    sub1.id = await db.add_subscription(sub1)
+    sub2.id = await db.add_subscription(sub2)
+    sub2.ai_filter_enabled = True
+    await db.update_subscription(sub2)
+
+    sub1_subscriber = Subscriber(subscription_id=sub1.id, umo="mock:user1", personal_config={})
+    await db.add_subscriber(sub1_subscriber)
+    subscriber = Subscriber(subscription_id=sub2.id, umo="mock:user2", personal_config={})
+    subscriber_id = await db.add_subscriber(subscriber)
+
+    assert await scheduler.fetch_subscription(sub1) == 1
+    # 第二次抓取命中跨订阅重复：不算新文章、不推送、不进 AI。
+    assert await scheduler.fetch_subscription(sub2) == 0
+    assert len(delivered) == 1
+    assert fake_filter.calls == []
+
+    async with db._acquire() as conn:
+        rows = await (await conn.execute(
+            "SELECT id, duplicate_of FROM articles ORDER BY id"
+        )).fetchall()
+    assert len(rows) == 2
+    assert rows[0]["duplicate_of"] is None
+    assert rows[1]["duplicate_of"] == rows[0]["id"]
+
+    unsent = await db.get_unsent_articles_for_subscriber(sub2.id, subscriber_id)
+    assert unsent == []
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_group_digest_skips_duplicate_articles(tmp_path):
+    db = Database(tmp_path / "dedupe_digest.db")
+    await db.init_db()
+    config = AIRSSConfig()
+
+    class MockFetcher(RSSFetcher):
+        async def fetch_feed(self, url, **kwargs):
+            return FetchResult(
+                success=True,
+                articles=[
+                    RSSArticle(
+                        title="Digest Topic",
+                        link="https://example.com/digest-post",
+                        guid="digest-guid",
+                        content="body",
+                    )
+                ],
+            )
+
+    scheduler = RSSScheduler(None, db, MockFetcher(), config, delivery=MessageDelivery(
+        platform_sender=lambda umo, text: None
+    ))
+
+    group = RSSGroup(name="digest", schedules=["08:00"])
+    group_id = await db.add_group(group)
+    sub1 = RSSSubscription(name="a", url="https://a.example.com/rss.xml", interval=5,
+                           source_group_id=group_id, ai_summary_enabled=True)
+    sub2 = RSSSubscription(name="b", url="https://b.example.com/rss.xml", interval=5,
+                           source_group_id=group_id, ai_summary_enabled=True)
+    sub1.id = await db.add_subscription(sub1)
+    sub2.id = await db.add_subscription(sub2)
+    for sub in (sub1, sub2):
+        await db.add_subscriber(Subscriber(subscription_id=sub.id, umo="mock:digest", personal_config={}))
+
+    await scheduler.fetch_subscription(sub1)
+    await scheduler.fetch_subscription(sub2)
+
+    targets = await scheduler._collect_digest_targets([sub1, sub2], 0)
+    assert len(targets) == 1
+    target = next(iter(targets.values()))
+    assert len(target["articles"]) == 1
+    assert target["articles"][0].title == "Digest Topic"
+
+    await db.close()

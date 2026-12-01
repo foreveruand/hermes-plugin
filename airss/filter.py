@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -27,17 +28,98 @@ from .models import RSSArticle
 logger = logging.getLogger("airss")
 
 DEFAULT_FILTER_PROMPT = (
-    "判断当前 RSS 文章是否与已有文章标题表达同一事件、同一新闻或高度重复主题。\n"
+    "判断每篇当前文章是否需要过滤。\n"
+    "需要过滤 = 与已有文章，或与当前批次中排在前面的当前文章重复，或明确命中附加过滤规则。\n"
+    "当前文章按给定顺序排列；每篇只与已有文章和排在前面的当前文章比较，不要与排在后面的当前文章比较，"
+    "由后面那篇负责判重，这样同一批重复只保留最前面一篇。\n"
     "同一主体但不同事件，以及同一事件的实质性新进展，都不算重复。\n"
-    "逐项判断每篇当前文章是否与任一已有文章重复。返回项的 id 必须是当前文章的 id，"
-    "绝不能使用已有文章的 id。每篇当前文章恰好返回一项。\n"
-    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}，不要解释。'
+    "逐项判断每篇当前文章是否需要过滤。返回项的 id 必须是当前文章的 id，绝不能使用已有文章的 id。"
+    "每篇当前文章恰好返回一项。\n"
+    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}；'
+    "true 表示需要过滤，false 表示保留，不要解释。"
 )
-DEFAULT_FILTER_SYSTEM_PROMPT = "你是 RSS 新闻主题去重分类器。只输出指定 JSON。"
+DEFAULT_FILTER_SYSTEM_PROMPT = "你是 RSS 内容过滤器。只输出指定 JSON。"
+INTRA_BATCH_NOTE = (
+    "【批次内去重】当前文章按给定顺序排列；每篇只与已有文章及排在前面的当前文章比较，"
+    "不要与排在后面的当前文章比较。这样同一批重复只保留最前面一篇。"
+)
+ADDITIONAL_FILTER_NOTE = (
+    "【附加过滤要求】如果文章没有与已有文章或前面的当前文章重复，但明确命中上面的附加过滤要求，"
+    "也把 duplicate 判为 true（表示需要过滤）；规则没有明确覆盖时保持 false。"
+)
+DEFAULT_JEV_FILTER_INSTRUCTIONS = (
+    "当前文章《{title}》序号 {index}。是否需要过滤？"
+    "按 state 中的过滤规则判断；不需要过滤时判 false。"
+)
+JEV_DUPLICATE_RULE = (
+    "与任一已有文章，或与序号小于当前文章的当前文章，表达同一事件、同一新闻或高度重复主题。"
+    "同一主体但不同事件、同一事件的实质性新进展不算重复。"
+    "序号 1 没有更早的当前文章，不能因为重复判 true。"
+)
 
 # Hermes 辅助任务槽：模型 / 思考等级 / 超时统一在 auxiliary.airss_filter 配置。
 AUX_TASK = "airss_filter"
 JEV_PROVIDERS = {"typesafe-jev", "jev"}
+
+
+def _normalize_title(title: str) -> str:
+    """标题归一化，仅用于同批次完全相同标题的去重。
+
+    去掉空白、标点和大小写差异，让“标题：xxx”和“标题: xxx”这类
+    只差排版的文章也能被确定性去重。
+    """
+    return re.sub(r"[\W_]+", "", (title or "").casefold())
+
+
+def _split_exact_title_duplicates(
+    articles: List[RSSArticle],
+) -> tuple[List[RSSArticle], Set[int]]:
+    """同一批次内标题完全相同的文章只保留第一篇，其余直接标记为过滤。
+
+    语义重复仍由模型判断；这里只是给完全相同的标题一个确定性的兜底，
+    避免两篇一模一样的最新文章都被发出去。
+    """
+    seen: Set[str] = set()
+    kept: List[RSSArticle] = []
+    duplicates: Set[int] = set()
+    for article in articles:
+        if article.id is None:
+            kept.append(article)
+            continue
+        key = _normalize_title(article.title or "")
+        if key and key in seen:
+            duplicates.add(article.id)
+            continue
+        if key:
+            seen.add(key)
+        kept.append(article)
+    return kept, duplicates
+
+
+def build_jev_questions(
+    current_articles: List[dict],
+) -> Dict[str, Dict[str, Any]]:
+    """每篇文章只问一个问题：是否需要过滤。
+
+    重复和附加规则的区别放在 state 的「过滤规则」里，模型只需要回答
+    true/false，不再分别回答重复和规则两个问题。
+    """
+    questions: Dict[str, Dict[str, Any]] = {}
+    for index, article in enumerate(current_articles, 1):
+        article_id = article["id"]
+        article_index = article.get("index", index)
+        title = (article.get("title") or "").strip()
+        questions[f"q_{article_id}"] = {
+            "type": "noul",
+            "instructions": DEFAULT_JEV_FILTER_INSTRUCTIONS.format(
+                title=title, index=article_index
+            ),
+            "criteria": {
+                "true": "需要过滤（命中 state 中的任一过滤规则）",
+                "false": "不需要过滤",
+            },
+        }
+    return questions
 
 
 def _aux_task_route(task: str) -> Dict[str, str]:
@@ -190,10 +272,12 @@ class AIFilterService:
         candidate_articles: List[dict],
         model_override: str = "",
         base_url_override: str = "",
+        filter_prompt: str = "",
         log_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[int, bool]:
         started = time.monotonic()
         ai_config = self.config.ai_config
+        filter_prompt = (filter_prompt or "").strip()
         jev = resolve_jev_settings(
             ai_config,
             profile_dir=self.profile_dir,
@@ -205,9 +289,24 @@ class AIFilterService:
         model = jev["model"]
         threshold = float(ai_config.get("ai_filter_decision_threshold", 0.5) or 0.5)
         log_meta = log_meta or {}
+        ordered_articles = []
+        for index, article in enumerate(current_articles, 1):
+            item = dict(article)
+            item["index"] = index
+            ordered_articles.append(item)
         state_text = json.dumps(
-            {"当前文章": current_articles, "已有文章": candidate_articles},
+            {
+                "过滤规则": {
+                    "重复": JEV_DUPLICATE_RULE,
+                    "附加": filter_prompt or "（无）",
+                },
+                "当前文章（按序号排列，序号越小越早）": ordered_articles,
+                "已有文章": candidate_articles,
+            },
             ensure_ascii=False,
+        )
+        jev_system_prompt = (
+            f"附加过滤规则：\n{filter_prompt}" if filter_prompt else ""
         )
 
         if not url or not api_key or not model:
@@ -219,6 +318,7 @@ class AIFilterService:
                 status="error",
                 error="Jev 凭据或模型未配置",
                 duration_ms=int((time.monotonic() - started) * 1000),
+                system_prompt=jev_system_prompt,
                 prompt=state_text,
                 **log_meta,
             )
@@ -226,20 +326,7 @@ class AIFilterService:
                 "Jev 需要 jev-approvals 的 OPENROUTER_API_KEY/TYPESAFE_API_KEY 与模型名"
             )
 
-        questions = {
-            f"q_{article['id']}": {
-                "type": "noul",
-                "instructions": (
-                    f"当前文章《{article['title']}》是否与任一已有文章表达同一事件、同一新闻或高度重复主题？"
-                    "同一主体但不同事件，以及同一事件的实质性新进展，都算不重复。"
-                ),
-                "criteria": {
-                    "true": "与任一已有文章重复",
-                    "false": "不与任何已有文章重复",
-                },
-            }
-            for article in current_articles
-        }
+        questions = build_jev_questions(ordered_articles)
         payload = {"model": model, "state": state_text, "questions": questions}
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -266,6 +353,7 @@ class AIFilterService:
                 status="error",
                 error=str(exc),
                 duration_ms=int((time.monotonic() - started) * 1000),
+                system_prompt=jev_system_prompt,
                 prompt=state_text,
                 **log_meta,
             )
@@ -281,6 +369,7 @@ class AIFilterService:
                 status="error",
                 error="响应缺少 answers",
                 duration_ms=int((time.monotonic() - started) * 1000),
+                system_prompt=jev_system_prompt,
                 prompt=state_text,
                 output=json.dumps(data, ensure_ascii=False),
                 **log_meta,
@@ -288,12 +377,13 @@ class AIFilterService:
             raise ValueError("Decision model response is missing answers")
 
         results: Dict[int, bool] = {}
-        for article in current_articles:
-            answer = answers.get(f"q_{article['id']}")
+        for article in ordered_articles:
+            article_id = article["id"]
+            answer = answers.get(f"q_{article_id}")
             noul = answer.get("noul") if isinstance(answer, dict) else None
             if not isinstance(noul, (int, float)) or isinstance(noul, bool):
                 raise ValueError("Decision model response is missing valid per-article answers")
-            results[article["id"]] = float(noul) >= threshold
+            results[article_id] = float(noul) >= threshold
 
         await log_ai_request(
             self.db,
@@ -302,6 +392,7 @@ class AIFilterService:
             model=model,
             status="ok",
             duration_ms=int((time.monotonic() - started) * 1000),
+            system_prompt=jev_system_prompt,
             prompt=state_text,
             output=json.dumps(data, ensure_ascii=False),
             duplicate_count=sum(1 for v in results.values() if v),
@@ -387,29 +478,56 @@ class AIFilterService:
             candidates = await self.db.get_recent_ai_filter_candidates(
                 recent_minutes, exclude_article_ids=exclude_ids, limit=limit
             )
-        if not candidates:
-            await self.db.set_article_ai_filter_results(dict.fromkeys(pending_ids, False))
+        # 同一批次内标题完全相同的文章只保留最前面一篇；语义重复仍交给模型。
+        model_pending, exact_duplicate_ids = _split_exact_title_duplicates(
+            pending_articles
+        )
+        results: Dict[int, bool] = {aid: True for aid in exact_duplicate_ids}
+        if not model_pending:
+            await self.db.set_article_ai_filter_results(results)
+            cached_results.update(results)
             return {aid for aid, is_dup in cached_results.items() if is_dup}
 
-        current_payload = [{"id": a.id, "title": (a.title or "").strip()} for a in pending_articles]
+        sub_prompt = (subscription_prompt or "").strip()
+        # 没有参考文章时，只有一篇待判断文章就没有可比较对象；但只要配置了
+        # 附加过滤规则，仍要调用模型判断这篇是否命中规则。
+        if (
+            not candidates
+            and len(model_pending) <= 1
+            and not sub_prompt
+            and not settings["prompt"]
+        ):
+            results.update({article.id: False for article in model_pending})
+            await self.db.set_article_ai_filter_results(results)
+            cached_results.update(results)
+            return {aid for aid, is_dup in cached_results.items() if is_dup}
+
+        current_payload = [
+            {"id": a.id, "title": (a.title or "").strip()} for a in model_pending
+        ]
         candidate_payload = [{"id": cid, "title": ctitle} for cid, ctitle in candidates]
 
         # 过滤提示词：全局默认 + 全局自定义（订阅源个性化在下面按批追加）。
         global_prompt = settings["prompt"] or DEFAULT_FILTER_PROMPT
-        sub_prompt = (subscription_prompt or "").strip()
 
-        # 待判断文章按批切分：参考文章固定为同一组，因此批内/批间都不会
-        # 互相成为参照，A、B 同时重复时不会被彼此屏蔽。
+        # Jev 用独立的第二问承接附加规则；生成模型则把规则追加到提示词。
+        jev_filter_parts: List[str] = []
+        if settings["prompt"]:
+            jev_filter_parts.append("全局过滤规则：\n" + settings["prompt"])
+        if sub_prompt:
+            jev_filter_parts.append("本条订阅源的特殊要求：\n" + sub_prompt)
+        jev_filter_prompt = "\n\n".join(jev_filter_parts)
+
+        # 待判断文章按批切分：批内文章按顺序互相比较，后面的重复由后面那篇负责。
         batch_size = int(settings["batch_size"] or 0)
         if batch_size > 0:
             chunks = [
-                pending_articles[i : i + batch_size]
-                for i in range(0, len(pending_articles), batch_size)
+                model_pending[i : i + batch_size]
+                for i in range(0, len(model_pending), batch_size)
             ]
         else:
-            chunks = [pending_articles]
+            chunks = [model_pending]
 
-        results: Dict[int, bool] = {}
         for batch_index, chunk in enumerate(chunks, 1):
             chunk_ids = {a.id for a in chunk if a.id is not None}
             if not chunk_ids:
@@ -428,12 +546,17 @@ class AIFilterService:
                         candidate_payload,
                         model_override=settings["model"],
                         base_url_override=settings.get("base_url", ""),
+                        filter_prompt=jev_filter_prompt,
                         log_meta=log_meta,
                     )
                 else:
                     prompt_parts = [global_prompt]
                     if sub_prompt:
                         prompt_parts.append("【本条订阅源的特殊要求】\n" + sub_prompt)
+                    if sub_prompt or settings["prompt"]:
+                        prompt_parts.append(ADDITIONAL_FILTER_NOTE)
+                    if settings["prompt"]:
+                        prompt_parts.append(INTRA_BATCH_NOTE)
                     prompt = (
                         "\n\n".join(prompt_parts)
                         + "\n\n"

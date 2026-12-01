@@ -403,6 +403,8 @@ class DigestService:
         article_signature: Optional[str] = None,
     ) -> Tuple[str, int]:
         """Generate an AI digest from articles."""
+        # 重复文章绝不进入总结：查询层已排除，这里再兜一层，防止其它调用方直接传入。
+        articles = [a for a in articles if not getattr(a, "duplicate_of", None)]
         if not articles:
             return "暂无新文章。", 0
 

@@ -426,44 +426,15 @@ class RSSScheduler:
             sub.last_modified = res.last_modified
         await self.db.update_subscription(sub)
 
-        # Store newly discovered articles
-        new_article_ids: Set[int] = set()
-        new_articles: List[RSSArticle] = []
-        if res.articles:
-            # Filter content_to_remove regex & black_keyword
-            filtered_articles = []
-            regex = None
-            if sub.content_to_remove:
-                try:
-                    regex = re.compile(sub.content_to_remove)
-                except Exception as e:
-                    logger.warning(f"Invalid content_to_remove regex for {sub.name}: {e}")
-
-            black_keywords = [
-                k.strip() for k in (sub.black_keyword or "").split(",") if k.strip()
-            ]
-
-            for art in res.articles:
-                if regex and art.content:
-                    art.content = regex.sub("", art.content)
-
-                if black_keywords:
-                    matched = any(
-                        (kw in (art.title or "")) or (kw in (art.content or ""))
-                        for kw in black_keywords
-                    )
-                    if matched:
-                        continue
-
-                art.subscription_id = sub.id or 0
-                filtered_articles.append(art)
-
-            for art in filtered_articles:
-                art_id = await self.db.add_article(art)
-                if art_id is not None:
-                    art.id = art_id
-                    new_article_ids.add(art_id)
-                    new_articles.append(art)
+        # 新消息入库链路保持线性，顺序不要调换：
+        #   1) content_to_remove 正则清洗
+        #   2) 订阅 black_keyword（命中直接丢弃，不入库）
+        #   3) 跨订阅确定性判重（重复也入库，但标记 duplicate_of）
+        #   4) 入库；只有未标记重复的文章才算本次新文章
+        #   5) AI 主题过滤（只看未标记重复的新文章）
+        #   6) 推送 / 分组总结（查询层再排除 duplicate_of）
+        prepared = self._prepare_fetched_articles(sub, res.articles)
+        new_article_ids, new_articles = await self._store_fetched_articles(sub, prepared)
 
         # AI 主题过滤在抓取后就执行，不依赖是否绑定推送接收端：
         # 面板的「已过滤」视图对没有接收端的订阅也应有内容。
@@ -478,6 +449,68 @@ class RSSScheduler:
         # Deliver newly discovered articles + catch up on unpushed backlogs (<24h)
         await self.deliver_subscription_articles(sub, new_article_ids)
         return len(new_article_ids)
+
+    def _prepare_fetched_articles(
+        self, sub: RSSSubscription, articles: List[RSSArticle]
+    ) -> List[RSSArticle]:
+        """链路第 1-2 步：content_to_remove 正则清洗 + 订阅黑名单。"""
+        if not articles:
+            return []
+
+        regex = None
+        if sub.content_to_remove:
+            try:
+                regex = re.compile(sub.content_to_remove)
+            except Exception as e:
+                logger.warning(f"Invalid content_to_remove regex for {sub.name}: {e}")
+
+        black_keywords = [
+            k.strip() for k in (sub.black_keyword or "").split(",") if k.strip()
+        ]
+
+        prepared: List[RSSArticle] = []
+        for art in articles:
+            if regex and art.content:
+                art.content = regex.sub("", art.content)
+
+            if black_keywords and any(
+                (kw in (art.title or "")) or (kw in (art.content or ""))
+                for kw in black_keywords
+            ):
+                continue
+            prepared.append(art)
+        return prepared
+
+    async def _store_fetched_articles(
+        self, sub: RSSSubscription, articles: List[RSSArticle]
+    ) -> tuple[Set[int], List[RSSArticle]]:
+        """链路第 3-4 步：跨订阅判重后入库。
+
+        命中重复时仍写库并标记 duplicate_of，保留可审计记录；
+        但它不进入 new_articles，因此不会被送去 AI 过滤、推送或分组总结。
+        """
+        new_article_ids: Set[int] = set()
+        new_articles: List[RSSArticle] = []
+        for art in articles:
+            art.subscription_id = sub.id or 0
+            art.duplicate_of = await self.db.find_duplicate_article(
+                art, incoming_visible=sub.visible_in_panel
+            )
+            art_id = await self.db.add_article(art)
+            if art_id is None:
+                continue
+            art.id = art_id
+            if art.duplicate_of is None:
+                new_article_ids.add(art_id)
+                new_articles.append(art)
+            else:
+                logger.info(
+                    "Duplicate article marked: sub=%s article=%s duplicate_of=%s",
+                    sub.id,
+                    art_id,
+                    art.duplicate_of,
+                )
+        return new_article_ids, new_articles
 
     async def _run_ai_filter(
         self, sub: RSSSubscription, new_articles: List[RSSArticle]

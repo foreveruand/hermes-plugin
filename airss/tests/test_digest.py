@@ -240,3 +240,20 @@ async def test_summary_model_selection_is_deprecated(tmp_path):
     assert "model" not in facade.calls[-1]
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_generate_digest_skips_duplicate_articles(tmp_path):
+    db = Database(tmp_path / "digest_dup.db")
+    await db.init_db()
+    service = DigestService(db, AIRSSConfig())
+    duplicate = RSSArticle(
+        title="重复文章",
+        link="https://example.com/dup",
+        guid="dup",
+        duplicate_of=99,
+    )
+    text, count = await service.generate_digest([duplicate], group_id=1)
+    assert text == "暂无新文章。"
+    assert count == 0
+    await db.close()
