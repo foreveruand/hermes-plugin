@@ -99,6 +99,23 @@ def _strip_decision_suffix(url: str) -> str:
     return url
 
 
+def _normalize_base_url(url: str) -> str:
+    """按 host 归一化 base_url。
+
+    已知聚合商（OpenRouter / TypeSafe 直连）的 base_url 是根地址，旧配置可能
+    误填了完整决策路径，先剥掉再统一拼接；自定义 Jev 兼容端点的约定是
+    base_url 就是完整决策地址，保留原路径——否则 `.../v1/systemone` 会被剥成
+    `.../v1` 后直接 POST，得到 404。
+    """
+    url = (url or "").strip()
+    if not url:
+        return ""
+    host = _host(url)
+    if _is_openrouter(host) or _is_typesafe(host):
+        return _strip_decision_suffix(url)
+    return url.rstrip("/")
+
+
 def resolve_jev_settings(
     ai_config: Optional[Dict[str, Any]] = None,
     profile_dir: Optional[Path] = None,
@@ -117,15 +134,15 @@ def resolve_jev_settings(
     provider = str(aux.get("provider") or "").strip().lower()
     approval_wired = provider in (JEV_PROVIDER, "jev")
 
-    base_url = _strip_decision_suffix(str(base_url_override or "").strip())
+    base_url = _normalize_base_url(base_url_override)
     if not base_url:
-        base_url = _strip_decision_suffix(
+        base_url = _normalize_base_url(
             str(ai_config.get("ai_filter_decision_url") or "").strip()
         )
     if not base_url and approval_wired:
-        base_url = _strip_decision_suffix(str(aux.get("base_url") or "").strip())
+        base_url = _normalize_base_url(str(aux.get("base_url") or "").strip())
     if not base_url:
-        base_url = _strip_decision_suffix(_plugin_setting("base_url"))
+        base_url = _normalize_base_url(_plugin_setting("base_url"))
     if not base_url:
         base_url = OPENROUTER_BASE
 
