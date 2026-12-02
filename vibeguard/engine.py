@@ -25,8 +25,20 @@ def _excluded(original: str, patterns: PatternSet) -> bool:
     return any(item and item in original for item in patterns.exclude)
 
 
+def _protected_spans(input_text: str, session: PlaceholderSession) -> List[Tuple[int, int]]:
+    """Spans already holding a code or a placeholder, which must not be masked again."""
+    spans = [(match.start(), match.end()) for match in CODE_RE.finditer(input_text)]
+    spans += [(match.start(), match.end())
+              for match in session.get_placeholder_regex().finditer(input_text)]
+    return spans
+
+
+def _overlaps(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
+    return any(start < other_end and other_start < end for other_start, other_end in spans)
+
+
 def redact_text(input_text: str, patterns: PatternSet, session: PlaceholderSession) -> Tuple[str, int]:
-    """Replace device names with codes and secrets with random values.
+    """Replace device names with codes and every other match with a placeholder.
 
     Returns (masked_text, count_of_replacements). Results are cached per session so
     the same history is not scanned again on every turn.
@@ -39,16 +51,18 @@ def redact_text(input_text: str, patterns: PatternSet, session: PlaceholderSessi
         return cached
 
     found: List[Dict[str, Any]] = []
+    protected = _protected_spans(input_text, session)
 
     # 1. Device names -> fixed codes
     entities = patterns.entities
     if entities is not None:
         for start, end, code in entities.find(input_text):
+            if _overlaps(start, end, protected):
+                continue
             found.append({"start": start, "end": end, "code": code, "kind": ENTITY})
 
     # 2. Configured keywords -> placeholders
-    for rule in patterns.keywords:
-        needle = rule["value"]
+    for needle in patterns.keywords:
         if not needle:
             continue
         start_pos = 0
@@ -59,19 +73,21 @@ def redact_text(input_text: str, patterns: PatternSet, session: PlaceholderSessi
             end = pos + len(needle)
             original = input_text[pos:end]
             start_pos = end
-            if original in patterns.exclude or session.is_fake(original):
+            if original in patterns.exclude or _overlaps(pos, end, protected):
                 continue
             found.append({"start": pos, "end": end, "original": original,
-                          "category": rule["category"], "kind": KEYWORD})
+                          "kind": KEYWORD})
 
-    # 3. Regular expressions -> random fakes
-    for compiled_re, category in patterns.regex:
+    # 3. Regular expressions -> placeholders
+    for compiled_re in patterns.regex:
         for match in compiled_re.finditer(input_text):
             original = match.group(0)
-            if not original or session.is_fake(original) or _excluded(original, patterns):
+            if not original or _excluded(original, patterns):
+                continue
+            if _overlaps(match.start(), match.end(), protected):
                 continue
             found.append({"start": match.start(), "end": match.end(), "original": original,
-                          "category": category, "kind": REGEX})
+                          "kind": REGEX})
 
     if not found:
         session.cache_put(input_text, input_text, 0)
@@ -96,10 +112,8 @@ def redact_text(input_text: str, patterns: PatternSet, session: PlaceholderSessi
         parts.append(input_text[last_idx:match["start"]])
         if match["kind"] == ENTITY:
             parts.append(f'{session.prefix}HIDDEN_{match["code"]}__')
-        elif match["kind"] == KEYWORD:
-            parts.append(session.get_or_create(match["original"], match["category"]))
         else:
-            parts.append(session.fake_for(match["original"], match["category"]))
+            parts.append(session.get_or_create(match["original"]))
         last_idx = match["end"]
         count += 1
     parts.append(input_text[last_idx:])
@@ -110,7 +124,7 @@ def redact_text(input_text: str, patterns: PatternSet, session: PlaceholderSessi
 
 
 def restore_text(input_text: str, session: PlaceholderSession) -> Tuple[str, int]:
-    """Restore codes, random fakes and placeholders back to their real values."""
+    """Restore codes and placeholders back to their real values."""
     if not input_text or not isinstance(input_text, str):
         return input_text, 0
 
@@ -126,9 +140,6 @@ def restore_text(input_text: str, session: PlaceholderSession) -> Tuple[str, int
             count += 1
             return surface
         input_text = CODE_RE.sub(_code, input_text)
-
-    input_text, fake_count = session.restore_fakes(input_text)
-    count += fake_count
 
     if session.prefix in input_text:
         re_ph = session.get_placeholder_regex()

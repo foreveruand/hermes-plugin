@@ -1,4 +1,4 @@
-"""Tests for the slim VibeGuard plugin: fixed codes, random fakes, stability."""
+"""Tests for the slim VibeGuard plugin: fixed codes, opaque placeholders, stability."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import engine  # noqa: E402
 import mapping  # noqa: E402
+import notice  # noqa: E402
 import patterns  # noqa: E402
 import session  # noqa: E402
 import topology  # noqa: E402
@@ -283,12 +284,12 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(restored, text)
         self.assertEqual(count, 2)
 
-    def test_keyword_placeholder_never_names_its_category(self) -> None:
-        for category in ("PROVINCE", "CITY", "COUNTY", "KEYWORD", ""):
-            sess = session.PlaceholderSession()
-            placeholder = sess.generate_placeholder("某省", category)
-            self.assertRegex(placeholder, r"^__VG_SECRET_[0-9a-f]{12}(?:_\d+)?__$")
-            self.assertTrue(sess.get_placeholder_regex().fullmatch(placeholder), placeholder)
+    def test_placeholder_is_opaque(self) -> None:
+        sess = session.PlaceholderSession()
+        placeholder = sess.get_or_create("某省")
+        self.assertRegex(placeholder, r"^__VG_SECRET_[0-9a-f]{12}(?:_\d+)?__$")
+        self.assertTrue(sess.get_placeholder_regex().fullmatch(placeholder), placeholder)
+        self.assertEqual(sess.lookup(placeholder), "某省")
 
     def test_mask_is_idempotent(self) -> None:
         text = "测101 身份证 110101199001011234"
@@ -297,18 +298,15 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(twice, masked)
         self.assertEqual(count, 0)
 
-    def test_fake_shapes(self) -> None:
-        cases = {
-            ("110101199001011234", "CHINA_ID"): r"\d{17}[\dX]",
-            ("13800138000", "CHINA_PHONE"): r"1[3-9]\d{9}",
-            ("user@corp.cn", "EMAIL"): r"[0-9a-f]{8}@example\.com",
-            ("sk-" + "a" * 48, "OPENAI_KEY"): r"sk-[A-Za-z0-9]{48}",
-        }
-        for (original, category), shape in cases.items():
-            fake = self.session.fake_for(original, category)
-            self.assertRegex(fake, "^" + shape + "$")
-            self.assertNotEqual(fake, original)
-            self.assertEqual(self.session.restore_fakes(fake)[0], original)
+    def test_secret_values_become_placeholders(self) -> None:
+        text = "证 110101199001011234，手机 13800138000，键 sk-" + "a" * 48
+        masked, count = engine.redact_text(text, self.patterns, self.session)
+        self.assertEqual(count, 3)
+        for original in ("110101199001011234", "13800138000", "sk-" + "a" * 48):
+            self.assertNotIn(original, masked)
+        self.assertEqual(masked.count("__VG_SECRET_"), 3)
+        restored, _ = engine.restore_text(masked, self.session)
+        self.assertEqual(restored, text)
 
     def test_excluded_domains_are_kept(self) -> None:
         text = "联系 ops@example.com 即可"
@@ -328,6 +326,37 @@ class EngineTests(unittest.TestCase):
         engine.redact_text(text, self.patterns, self.session)
         elapsed = __import__("time").perf_counter() - start
         self.assertLess(elapsed, 0.25, "masking %d chars took %.3fs" % (len(text), elapsed))
+
+    def test_non_ascii_regex_uses_a_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pattern_set = patterns.build_pattern_set(
+                {"keywords": [], "regex": [{"pattern": r"[\u4e00-\u9fa5]{2,6}县",
+                                             "category": "PLACE"}], "builtin": []},
+                {"base_dir": str(base), "mapping": str(base / "mapping.json")},
+            )
+            sess = session.PlaceholderSession()
+            text = "甲乙丙县的巡检"
+            masked, count = engine.redact_text(text, pattern_set, sess)
+            self.assertEqual(count, 1)
+            self.assertTrue(masked.startswith("__VG_SECRET_"))
+            self.assertIn("的巡检", masked)
+            self.assertNotIn("县", masked)
+            self.assertEqual(engine.restore_text(masked, sess)[0], text)
+
+    def test_placeholder_is_not_masked_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pattern_set = patterns.build_pattern_set(
+                {"keywords": [], "regex": [{"pattern": r"[0-9a-f]{8,}"}], "builtin": []},
+                {"base_dir": str(base), "mapping": str(base / "mapping.json")},
+            )
+            sess = session.PlaceholderSession()
+            masked, count = engine.redact_text("deadbeefcafe", pattern_set, sess)
+            self.assertEqual(count, 1)
+            again, count = engine.redact_text(masked, pattern_set, sess)
+            self.assertEqual(again, masked)
+            self.assertEqual(count, 0)
 
 
 class TopologyTests(unittest.TestCase):
@@ -378,6 +407,19 @@ class TopologyTests(unittest.TestCase):
         parsed = topology.parse(text)
         self.assertEqual(parsed["site_count"], 2)
         self.assertEqual([len(s["devices"]) for s in parsed["sites"]], [1, 1])
+
+
+class NoticeTests(unittest.TestCase):
+    def test_notice_explains_codes_and_placeholders(self) -> None:
+        text = notice.build_placeholder_notice("__VG_", has_entities=True)
+        self.assertRegex(text, r"__VG_HIDDEN_[SK]\d+__")
+        self.assertIn("__VG_SECRET_0123456789ab__", text)
+        self.assertNotIn("random value", text)
+
+    def test_notice_omits_entity_codes_without_a_mapping(self) -> None:
+        text = notice.build_placeholder_notice("__MASK_", has_entities=False)
+        self.assertNotRegex(text, r"__VG_HIDDEN_[SK]\d+__")
+        self.assertIn("__MASK_SECRET_0123456789ab__", text)
 
 
 if __name__ == "__main__":

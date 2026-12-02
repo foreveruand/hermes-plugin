@@ -4,21 +4,21 @@
 
 | 对象 | 处理 | 模型看到 |
 | --- | --- | --- |
-| 站点、设备等敏感实体名 | **固定映射**，代号存 `data/vibeguard/mapping.json` | `[[S12]]`、`[[K3]]` |
-| 密钥、身份证号、手机号、邮箱 | **随机替换**，假值只存在当前进程 | 形如真的随机值 |
+| 站点、设备等敏感实体名 | **固定映射**，代号存 `data/vibeguard/mapping.json` | `__VG_HIDDEN_S12__`、`__VG_HIDDEN_K3__` |
+| 密钥、身份证号、手机号、邮箱、配置里匹配到的其他文本 | **会话内占位符**，不保留原值形态 | `__VG_SECRET_<hash>__` |
 
-两者都能还原：本地工具执行前、最终答复发给用户前，代号和假值都会换回真值。
+两者都能还原：本地工具执行前、最终答复发给用户前，代号和占位符都会换回真值。
 检测全部在本地完成，没有模型参与，也没有数据库和密钥文件。
 
 ## 工作方式
 
-    user text   --[llm_request]---------->  [[S12]] / 假身份证号   -> provider
-    tool_call   --[tool_request]---------->  真名 / 真号            -> 工具执行
-    tool result --[transform_tool_result]->  [[S12]] / 假号         -> 模型
-    answer      --[transform_llm_output]-->  真名 / 真号            -> 用户
+    user text   --[llm_request]---------->  __VG_HIDDEN_S12__ / __VG_SECRET_...  -> provider
+    tool_call   --[tool_request]---------->  真名 / 真号 / 真密钥       -> 工具执行
+    tool result --[transform_tool_result]->  __VG_HIDDEN_S12__ / __VG_SECRET_...  -> 模型
+    answer      --[transform_llm_output]-->  真名 / 真号 / 真密钥       -> 用户
 
 - 代号固定：同一个名称永远同一个 `__VG_HIDDEN_S\d+__`，跨轮、跨重启、跨重建都不变。
-- 假值随手生成：只为骗过模型，重启即失效，不落盘。
+- 占位符随进程生成：同一会话里同一个原值对应同一个 `__VG_SECRET_<hash>__`，重启即失效，不落盘。
 - 幂等：已脱敏的历史再扫一遍不会二次替换。
 
 ## 数据文件
@@ -44,7 +44,7 @@
   "mapping": "",
   "patterns": {
     "keywords": [],
-    "regex": [{"pattern": "sk-[A-Za-z0-9]{48}", "category": "CREDENTIAL"}],
+    "regex": [{"pattern": "sk-[A-Za-z0-9]{48}"}],
     "builtin": ["china_id", "china_phone", "email"],
     "exclude": ["example.com", "localhost"]
   },
@@ -58,8 +58,8 @@
 
 - `mapping`：留空表示 `<profile>/data/vibeguard/mapping.json`。
 - `patterns.builtin`：`china_id`、`china_phone`、`email`、`ipv4`、`uuid`、`mac` 可选。
-- `patterns.regex` 的 `category` 决定假值形态：`CREDENTIAL` 保留 `sk-`/`ghp_`/`AKIA` 前缀，其余按字符类别逐个随机。
-- `patterns.keywords` 是 v1 的兼容路径：命中后换成 `__VG_<类别>_<hash>__` 占位符，一般不用。
+- `patterns.regex` 命中的任何文本都换成 `__VG_SECRET_<hash>__` 占位符；`category` 字段仍可写，但不再影响输出。
+- `patterns.keywords` 命中后同样换成 `__VG_SECRET_<hash>__`，适合把不在清单里的固定名称也盖住。
 
 ## 定期同步
 

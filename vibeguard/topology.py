@@ -48,7 +48,7 @@ _BARE_ID = re.compile(r"^[\u4e00-\u9fa5ⅠⅡⅢⅣⅤⅥ]{1,4}\d{3,4}[甲乙]?$
 _ID_MARK = re.compile(r"[0-9ⅠⅡⅢⅣⅤⅥ#＃]")
 
 _SPLIT = re.compile(r"[、，,；;]")
-#: "测220级东线", "王35级线", "楼李110级上线"
+#: "示例220级东线", "示例35级线", "__VG_HIDDEN_K99999__级上线"
 _GROUP_LINE = re.compile(
     r"^[\u4e00-\u9fa5A-Za-z0-9]{1,8}(?P<level>\d{2,3})级(?P<side>[东南西北中上下]?)线$"
 )

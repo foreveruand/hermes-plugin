@@ -19,9 +19,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "patterns": {
         "keywords": [],
         "regex": [
-            {"pattern": r"sk-[A-Za-z0-9]{48}", "category": "CREDENTIAL"},
-            {"pattern": r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}", "category": "CREDENTIAL"},
-            {"pattern": r"AKIA[0-9A-Z]{16}", "category": "CREDENTIAL"},
+            {"pattern": r"sk-[A-Za-z0-9]{48}"},
+            {"pattern": r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}"},
+            {"pattern": r"AKIA[0-9A-Z]{16}"},
         ],
         "builtin": ["china_id", "china_phone", "email"],
         "exclude": ["example.com", "localhost", "127.0.0.1", "0.0.0.0"],

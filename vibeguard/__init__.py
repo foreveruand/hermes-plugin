@@ -1,8 +1,9 @@
 """VibeGuard Privacy Protection Plugin for Hermes Agent.
 
 Sensitive names (sites, devices) are replaced by fixed codes from
-data/vibeguard/mapping.json; credentials, ID numbers and phone numbers are
-replaced by realistic random values that are restored on the way back.
+data/vibeguard/mapping.json; every other match (credentials, ID and phone
+numbers, configured names) becomes an opaque placeholder. Both are restored on
+the way back.
 """
 
 from __future__ import annotations
@@ -57,7 +58,8 @@ def register(ctx: Any) -> None:
     entities = patterns.entities
 
     logger.info(
-        "[vibeguard] Initialized with %d regex rules, %d keywords, %d mapped devices.",
+        "[vibeguard] Initialized with %d regex rules, %d keywords, %d mapped devices; "
+        "non-entity matches use opaque placeholders.",
         len(patterns.regex),
         len(patterns.keywords),
         entities.count if entities is not None else 0,
@@ -138,7 +140,8 @@ def register(ctx: Any) -> None:
 
         # If anything was masked, make sure the model knows what the codes mean
         if sess.has_secrets and isinstance(req.get("messages"), list):
-            notice = build_placeholder_notice(sess.prefix)
+            has_entities = bool(sess.entities is not None and sess.entities.count)
+            notice = build_placeholder_notice(sess.prefix, has_entities=has_entities)
             has_notice = False
             for m in req["messages"]:
                 if isinstance(m, dict) and m.get("role") == "system":
