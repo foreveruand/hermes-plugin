@@ -31,6 +31,6 @@ plugins:
     ref: 65d0c5f7d6e658a423b5215e0f366f5c276bc4d2
     subdir: raw-shell
   - repo: foreveruand/hermes-plugin
-    ref: 310b72862c02e707e53fc84b53ab6ddda524748f
+    ref: cb047ddf2b54e58970461d352ee4ebc697d42fd7
     subdir: vibeguard
 skills: []
