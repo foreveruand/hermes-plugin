@@ -26,7 +26,7 @@ class AIRSSConfig:
             # AI 过滤的运行参数；模型 / provider / 思考等级统一由 Hermes
             # auxiliary.airss_filter 决定（插件不再提供模型选择）。
             "ai_filter_prompt": "",
-            # 过滤时作为参照的同分组文章数量（0 = 用内置默认）。
+            # 过滤时作为参照的同订阅源文章数量（0 = 用内置默认）。
             "ai_filter_ref_count": 50,
             # 每次请求一起判断的文章数（0 = 全部一次）。参考文章不计入此数。
             "ai_filter_batch_size": 0,
@@ -37,7 +37,6 @@ class AIRSSConfig:
             "ai_filter_decision_key": "",
             "ai_filter_decision_model": "~typesafe/jev-latest",
             "ai_filter_decision_threshold": 0.5,
-            "ai_filter_recent_minutes": 30,
         }
     )
     fetch_config: Dict[str, Any] = field(

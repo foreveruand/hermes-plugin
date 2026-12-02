@@ -1,5 +1,8 @@
 """AI topic duplicate filter for AIRSS.
 
+对同一订阅源内的文章做主题去重：当前文章与同订阅源的近期文章、以及本批
+排在前面的文章比较。跨订阅源的重复在入库时由 dedupe.py 的确定性判重处理。
+
 模型 / provider / 思考等级统一由 Hermes 的 auxiliary.airss_filter 决定；
 插件只保留过滤自身的参数：展板 board_config 里的参考文章数、批量大小与提示词。
 
@@ -439,6 +442,28 @@ class AIFilterService:
     # 主流程
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _resolve_subscription_scope(
+        subscription_id: Optional[int], articles: List[RSSArticle]
+    ) -> int:
+        """确定本批文章用于取参考文章的订阅源。
+
+        优先用调用方传入的 subscription_id；没有传入时，从文章本身推导。
+        本批文章必须来自同一个订阅源才能取参考；确定不了就返回 0，
+        此时只做批内比较，绝不跨订阅源拿参考文章。
+        """
+        if subscription_id:
+            try:
+                return int(subscription_id)
+            except (TypeError, ValueError):
+                pass
+        scope_ids = {
+            int(article.subscription_id)
+            for article in articles
+            if article.subscription_id
+        }
+        return scope_ids.pop() if len(scope_ids) == 1 else 0
+
     async def filter_duplicate_articles(
         self,
         articles: List[RSSArticle],
@@ -467,17 +492,17 @@ class AIFilterService:
 
         pending_ids = set(articles_by_id) - set(cached_results)
         exclude_ids = list(articles_by_id)
-        if group_id:
-            candidates = await self.db.get_group_ai_filter_candidates(
-                int(group_id), exclude_article_ids=exclude_ids, limit=limit
+        scope_subscription_id = self._resolve_subscription_scope(
+            subscription_id, list(articles_by_id.values())
+        )
+        if scope_subscription_id:
+            # 参考文章只取同一订阅源；跨订阅源的重复由入库判重（dedupe.py）负责。
+            candidates = await self.db.get_subscription_ai_filter_candidates(
+                scope_subscription_id, exclude_article_ids=exclude_ids, limit=limit
             )
         else:
-            recent_minutes = int(
-                self.config.ai_config.get("ai_filter_recent_minutes", 30) or 30
-            )
-            candidates = await self.db.get_recent_ai_filter_candidates(
-                recent_minutes, exclude_article_ids=exclude_ids, limit=limit
-            )
+            # 无法确定订阅源时不做跨源比较，只保留批内去重。
+            candidates = []
         # 同一批次内标题完全相同的文章只保留最前面一篇；语义重复仍交给模型。
         model_pending, exact_duplicate_ids = _split_exact_title_duplicates(
             pending_articles
@@ -535,7 +560,7 @@ class AIFilterService:
             chunk_payload = [{"id": a.id, "title": (a.title or "").strip()} for a in chunk]
             log_meta: Dict[str, Any] = {
                 "group_id": int(group_id) if group_id else None,
-                "subscription_id": int(subscription_id) if subscription_id else None,
+                "subscription_id": scope_subscription_id or None,
                 "batch_index": batch_index if len(chunks) > 1 else None,
                 "article_count": len(chunk_ids),
             }

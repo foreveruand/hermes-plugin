@@ -293,6 +293,38 @@
       borderRadius: 8, border: "1px solid transparent",
       background: "transparent", color: "inherit", opacity: 0.72,
     },
+    /* 移动端阅读页：真正全屏，工具栏让开刘海/状态栏；按钮可见 34px，热区 44px */
+    readerOverlayMobile: { padding: 0, alignItems: "stretch" },
+    readerPanelMobile: {
+      width: "100%", maxWidth: "none", maxHeight: "100dvh",
+      borderRadius: 0, boxShadow: "none",
+    },
+    readerBarMobile: {
+      flexWrap: "nowrap",
+      paddingTop: "calc(6px + env(safe-area-inset-top))",
+      paddingLeft: "max(12px, env(safe-area-inset-left))",
+      paddingRight: "max(12px, env(safe-area-inset-right))",
+      background: "var(--background, #1c1c1e)",
+    },
+    readerHitMobile: {
+      minWidth: 44, height: 44, padding: "5px 0", flexShrink: 0,
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      border: 0, background: "transparent", color: "inherit", cursor: "pointer",
+    },
+    readerBackVisualMobile: {
+      display: "inline-flex", alignItems: "center", gap: 5,
+      height: 34, padding: "0 10px 0 8px", borderRadius: 9,
+      border: "1px solid rgba(127,127,127,.42)",
+      background: "rgba(127,127,127,.10)",
+      fontSize: 12.5, fontWeight: 600,
+    },
+    readerCloseVisualMobile: {
+      width: 34, height: 34, borderRadius: 9,
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      border: "1px solid rgba(127,127,127,.42)",
+      background: "rgba(127,127,127,.10)",
+    },
+    readerScrollMobile: { padding: "0 12px", overscrollBehavior: "contain" },
     readerSource: {
       display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0,
       maxWidth: 220, marginLeft: 4, fontSize: 12.5,
@@ -1259,6 +1291,12 @@
     };
 
     useEffect(function () {
+      var previous = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+      return function () { document.body.style.overflow = previous; };
+    }, []);
+
+    useEffect(function () {
       var cached = props.notesCache && props.notesCache[current.id];
       if (!cached) {
         fetchJSON(API + "/articles/" + current.id + "/notes")
@@ -1564,21 +1602,26 @@
     }
 
     return el("div", {
-      style: Object.assign({}, S.readerOverlay, isMobile ? { padding: "10px 8px" } : null),
+      style: Object.assign({}, S.readerOverlay, isMobile ? S.readerOverlayMobile : null),
       onClick: function (e) { if (e.target === e.currentTarget) props.onClose(); },
     },
       el("div", {
-        style: Object.assign({}, S.readerPanel, isMobile ? {
-          maxHeight: "calc(100vh - 20px)", borderRadius: 10,
-        } : null),
+        style: Object.assign({}, S.readerPanel, isMobile ? S.readerPanelMobile : null),
       },
         langOpen ? el("div", {
           key: "mask", style: S.langPopMask,
           onClick: function () { setLangOpen(false); },
         }) : null,
-        el("div", { style: S.readerBar },
+        el("div", { style: Object.assign({}, S.readerBar, isMobile ? S.readerBarMobile : null) },
           el("div", { style: S.readerBarLeft },
-            iconButton("back", "返回列表（Esc）", props.onClose, 16),
+            isMobile ? el("button", {
+              style: S.readerHitMobile,
+              onClick: props.onClose,
+              title: "返回列表",
+              "aria-label": "返回列表",
+            }, el("span", { style: S.readerBackVisualMobile },
+              articleIcon("back", { size: 15 }), "返回"))
+              : iconButton("back", "返回列表（Esc）", props.onClose, 16),
             detail.subscription_name && !isMobile ? el("span", { style: S.readerSource },
               el("span", { style: S.readerFav }, (detail.subscription_name || "?").slice(0, 1)),
               el("span", { style: S.readerSrcName }, detail.subscription_name)
@@ -1591,10 +1634,17 @@
             translateControl,
             !isMobile ? iconButton("note", "注解（N）", function () { toggleNotes(); }) : null,
             !isMobile && props.renderActions ? props.renderActions(detail, { gap: 2 }) : null,
-            iconButton("close", "关闭（Esc）", props.onClose)
+            isMobile ? el("button", {
+              style: S.readerHitMobile,
+              onClick: props.onClose,
+              title: "关闭（Esc）",
+              "aria-label": "关闭",
+            }, el("span", { style: S.readerCloseVisualMobile },
+              articleIcon("close", { size: 15 })))
+              : iconButton("close", "关闭（Esc）", props.onClose)
           )
         ),
-        el("div", { style: S.readerScroll },
+        el("div", { style: Object.assign({}, S.readerScroll, isMobile ? S.readerScrollMobile : null) },
           el("div", {
             style: Object.assign({}, S.readerDoc, isMobile ? { padding: "20px 4px 48px" } : null),
           }, docKids)
@@ -3435,8 +3485,8 @@
               el("div", { style: { display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 } },
                 "AI 主题去重过滤",
                 el(InfoTip, {
-                  text: "开启后，抓取到的新文章会与该分组内的已抓文章比较，标题重复（同一事件/同一新闻）的标记为已过滤。" +
-                    "模型与参考数量默认取「设置」页的全局配置；这里可为本订阅源单独指定提示词与参考文章数。",
+                  text: "开启后，抓取到的新文章会与该订阅源自己的已抓文章比较，标题重复（同一事件/同一新闻）的标记为已过滤。" +
+                    "跨订阅源的重复在入库时另行判重。模型与参考数量默认取「设置」页的全局配置；这里可为本订阅源单独指定提示词与参考文章数。",
                 })
               ),
               check("为本订阅源启用 AI 过滤", d.ai_filter_enabled, function (e) {
@@ -3944,7 +3994,7 @@
           el(InfoTip, {
             text: "订阅源在「订阅源 · 高级设置」里开启过滤后生效。" +
               "模型、provider、思考等级统一由 Hermes「设置 → 辅助模型」的 airss_filter 决定（这里是只读状态）；" +
-              "本卡片只保留过滤自身的参数：参考文章只取同分组、不跨组；" +
+              "本卡片只保留过滤自身的参数：参考文章只取同一订阅源、不跨源；" +
               "每次请求一起判断「每批文章数」篇（0 = 全部一次），同批文章互不作为参考。" +
               "把 airss_filter 的 provider 设为 typesafe-jev 即走 Jev 决策模型，凭据复用 jev-approvals。",
           })
@@ -3955,7 +4005,7 @@
             style: Object.assign({}, S.input, { width: 150 }),
             type: "number", min: 1, max: 1000,
             value: t.ref_count,
-            title: "过滤时作为参照的同分组文章数量",
+            title: "过滤时作为参照的同订阅源文章数量",
             onChange: function (e) {
               setT(function (prev) { return Object.assign({}, prev, { ref_count: e.target.value }); });
             },

@@ -1096,65 +1096,34 @@ class Database:
             )
             await conn.commit()
 
-    async def get_recent_ai_filter_candidates(
-        self, recent_minutes: int, exclude_article_ids: List[int], limit: int = 50
+    async def get_subscription_ai_filter_candidates(
+        self, subscription_id: int, exclude_article_ids: List[int], limit: int = 50
     ) -> List[Tuple[int, str]]:
-        if recent_minutes <= 0 or limit <= 0:
+        """同一订阅源内、最近的参考文章（用于 AI 主题去重）。
+
+        只取该订阅源自己的文章，不跨订阅源、也不跨分组；按 fetched_at 倒序取
+        limit 条。跨订阅源的重复由入库时的确定性判重负责。
+        已判定为重复（ai_filter_result=1）的文章不再作为参考。
+        """
+        if subscription_id <= 0 or limit <= 0:
             return []
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=recent_minutes)
         async with self._acquire() as conn:
-            params: List[Any] = [cutoff.isoformat()]
+            params: List[Any] = [subscription_id]
             exclude_clause = ""
             if exclude_article_ids:
                 placeholders = ",".join("?" * len(exclude_article_ids))
                 exclude_clause = f"AND id NOT IN ({placeholders})"
                 params.extend(exclude_article_ids)
             params.append(limit)
-
             cursor = await conn.execute(
                 f"""
                 SELECT id, title FROM articles
-                WHERE fetched_at >= ?
+                WHERE subscription_id = ?
                 AND title IS NOT NULL AND title != ''
                 AND duplicate_of IS NULL
                 AND (ai_filter_result IS NULL OR ai_filter_result = 0)
                 {exclude_clause}
-                ORDER BY fetched_at DESC
-                LIMIT ?
-                """,
-                params,
-            )
-            rows = await cursor.fetchall()
-            return [(int(r["id"]), str(r["title"])) for r in rows]
-
-    async def get_group_ai_filter_candidates(
-        self, group_id: int, exclude_article_ids: List[int], limit: int = 50
-    ) -> List[Tuple[int, str]]:
-        """同分组内、最近的参考文章（用于 AI 主题去重）。
-
-        只取该分组订阅源下的文章，不跨分组；按 fetched_at 倒序取 limit 条。
-        已判定为重复（ai_filter_result=1）的文章不再作为参考。
-        """
-        if limit <= 0:
-            return []
-        async with self._acquire() as conn:
-            params: List[Any] = [group_id]
-            exclude_clause = ""
-            if exclude_article_ids:
-                placeholders = ",".join("?" * len(exclude_article_ids))
-                exclude_clause = f"AND a.id NOT IN ({placeholders})"
-                params.extend(exclude_article_ids)
-            params.append(limit)
-            cursor = await conn.execute(
-                f"""
-                SELECT a.id, a.title FROM articles a
-                JOIN subscriptions s ON s.id = a.subscription_id
-                WHERE s.source_group_id = ?
-                AND a.title IS NOT NULL AND a.title != ''
-                AND a.duplicate_of IS NULL
-                AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0)
-                {exclude_clause}
-                ORDER BY a.fetched_at DESC, a.id DESC
+                ORDER BY fetched_at DESC, id DESC
                 LIMIT ?
                 """,
                 params,

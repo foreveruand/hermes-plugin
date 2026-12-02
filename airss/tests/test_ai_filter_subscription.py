@@ -1,4 +1,4 @@
-"""Tests for the subscription-level AI filter and group-scoped references."""
+"""Tests for the subscription-level AI filter and subscription-scoped references."""
 
 import pytest
 
@@ -21,32 +21,36 @@ async def _add_sub(db, name, url, group_id):
 
 
 @pytest.mark.asyncio
-async def test_group_candidates_stay_inside_group(tmp_path):
-    db = Database(tmp_path / "group.db")
+async def test_subscription_candidates_do_not_cross_sources(tmp_path):
+    db = Database(tmp_path / "scope.db")
     await db.init_db()
     sub_a = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub_b = await _add_sub(db, "B", "https://example.com/b.xml", 2)
+    sub_b = await _add_sub(db, "B", "https://example.com/b.xml", 1)
 
     await db.add_article(
-        RSSArticle(subscription_id=sub_b, title="Other group story", guid="b1",
+        RSSArticle(subscription_id=sub_b, title="Other source story", guid="b1",
                    link="https://example.com/b1")
     )
     mine = await db.add_article(
-        RSSArticle(subscription_id=sub_a, title="Same group story", guid="a1",
+        RSSArticle(subscription_id=sub_a, title="Same source story", guid="a1",
                    link="https://example.com/a1")
     )
     assert mine
 
-    candidates = await db.get_group_ai_filter_candidates(1, exclude_article_ids=[mine], limit=50)
-    assert candidates == []
+    candidates = await db.get_subscription_ai_filter_candidates(
+        sub_a, exclude_article_ids=[], limit=50
+    )
+    assert [title for _id, title in candidates] == ["Same source story"]
 
-    candidates_all = await db.get_group_ai_filter_candidates(2, exclude_article_ids=[], limit=50)
-    assert [title for _id, title in candidates_all] == ["Other group story"]
+    candidates_b = await db.get_subscription_ai_filter_candidates(
+        sub_b, exclude_article_ids=[], limit=50
+    )
+    assert [title for _id, title in candidates_b] == ["Other source story"]
     await db.close()
 
 
 @pytest.mark.asyncio
-async def test_filter_reports_duplicate_from_same_group(tmp_path):
+async def test_filter_reports_duplicate_from_same_subscription(tmp_path):
     db = Database(tmp_path / "dup.db")
     await db.init_db()
     sub = await _add_sub(db, "A", "https://example.com/a.xml", 1)
@@ -65,11 +69,53 @@ async def test_filter_reports_duplicate_from_same_group(tmp_path):
 
     service = AIFilterService(db, AIRSSConfig(), llm_caller=mock_llm)
     duplicates = await service.filter_duplicate_articles(
-        [target], group_id=1, subscription_prompt="只看科技新闻", ref_count=5
+        [target], group_id=1, subscription_id=sub,
+        subscription_prompt="只看科技新闻", ref_count=5,
     )
     assert duplicates == {real_id}
-    # 参考文章来自同分组
+    # 参考文章来自同订阅源
     assert existing_id != real_id
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_filter_reference_set_is_subscription_scoped(tmp_path):
+    """同分组但不同订阅源的文章不能进入参考集。"""
+    db = Database(tmp_path / "scoped.db")
+    await db.init_db()
+    sub_a = await _add_sub(db, "A", "https://example.com/a.xml", 1)
+    sub_b = await _add_sub(db, "B", "https://example.com/b.xml", 1)
+
+    await db.add_article(
+        RSSArticle(subscription_id=sub_b, title="Cross source headline", guid="b1",
+                   link="https://example.com/b1")
+    )
+    await db.add_article(
+        RSSArticle(subscription_id=sub_a, title="Same source reference", guid="a1",
+                   link="https://example.com/a1")
+    )
+    target = RSSArticle(
+        subscription_id=sub_a, title="New story", guid="a2",
+        link="https://example.com/a2",
+    )
+    target.id = await db.add_article(target)
+
+    prompts = []
+
+    async def mock_llm(prompt: str, system_prompt: str = "") -> str:
+        prompts.append(prompt)
+        return '[{"id": %d, "duplicate": false}]' % target.id
+
+    service = AIFilterService(db, AIRSSConfig(), llm_caller=mock_llm)
+    duplicates = await service.filter_duplicate_articles(
+        [target], group_id=1, subscription_id=sub_a
+    )
+
+    assert duplicates == set()
+    assert len(prompts) == 1
+    references = prompts[0].split("已有文章：", 1)[1]
+    assert "Same source reference" in references
+    assert "Cross source headline" not in references
     await db.close()
 
 
@@ -154,7 +200,7 @@ async def test_batch_chunks_share_one_reference_set(tmp_path):
             return json.dumps([{"id": item["id"], "duplicate": False} for item in current])
 
     service = AIFilterService(db, AIRSSConfig(), llm_facade=Facade())
-    duplicates = await service.filter_duplicate_articles([a, b], group_id=1)
+    duplicates = await service.filter_duplicate_articles([a, b], group_id=1, subscription_id=sub_id)
 
     assert duplicates == set()
     assert len(calls) == 2
