@@ -10,7 +10,7 @@ author: foreveruand
 version: 1.0.1
 plugins:
   - repo: foreveruand/hermes-plugin
-    ref: 86a38b20c8a26034ae534acf4ee78614060c2c95
+    ref: 529f7e02b01f9eb78ba9580eb582f4c1a58cf2f3
     subdir: airss
   - repo: foreveruand/hermes-plugin
     ref: 0279324f3856884fe60b7dbde74b2fdce1f1f93e
