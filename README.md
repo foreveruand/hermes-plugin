@@ -59,7 +59,7 @@ hermes plugins install foreveruand/hermes-plugin/airss --enable
 hermes plugins install https://github.com/foreveruand/hermes-plugin/tree/main/airss --enable
 ```
 
-装完按各插件 `plugin.yaml` 的 `config_schema` 在 Hermes 配置里填写参数。带 `dashboard/` 子目录的插件（airss 的「RSS 展板」）会给 Web 仪表盘（`hermes dashboard`）注册页签，安装后需重启 dashboard 才会挂载后端路由。
+装完按各插件 `plugin.yaml` 的 `config_schema` 在 Hermes 配置里填写参数。带 `dashboard/` 子目录的插件（airss 的「RSS 展板」、nikke-tracker 的「NIKKE 养成」）会给旧 Web 仪表盘（`hermes dashboard`，已弃用）注册页签，安装后需重启 dashboard 才会挂载后端路由；同时这两个插件自带 `desktop/plugin.js`，给 Hermes Desktop / gateway Webapp 注册同名页面（airss 的 `desktop/plugin.js` 由 `desktop/build.py` 从 dashboard bundle 机械生成，改 bundle 后要重新生成），安装后在 Capabilities → Plugins 里打开对应插件的桌面半边即可。
 
 **私有仓库凭据**：本仓库是私有仓库，`hermes plugins install` 非交互克隆，需要在运行 Hermes 的机器上预先备好一种凭据——Hermes `.env` 里的 `GITHUB_TOKEN`/`GH_TOKEN`、`gh auth login` 的登录态、git 凭据助手，或改用 SSH 地址并把钥匙放进 ssh-agent。
 
