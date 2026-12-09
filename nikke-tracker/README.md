@@ -16,7 +16,10 @@
 hermes plugins install foreveruand/hermes-plugin/nikke-tracker --enable
 ```
 
-然后重启 `hermes dashboard`，面板右上角 profile 选对应 profile，页签 `/nikke` 出现在 Skills 之后。若页签不出现，确认插件已 enabled；仍不出现则重启 dashboard（插件 API 在启动时挂载）。
+两种面板共用同一份后端 API（`/api/plugins/nikke-tracker/`）：
+
+- **Webapp / Hermes Desktop（推荐）**：插件自带 `desktop/plugin.js`（由 `dashboard/build.sh` 与 dashboard bundle 一起构建），安装后 gateway 会把它同步到 `desktop-plugins/nikke-tracker/`。在 Capabilities → Plugins 里打开本插件的桌面半边，侧栏出现「NIKKE 养成」入口（路由 `/nikke`）。若页签不出现，先确认插件已 enabled、桌面半边已打开，再用 ⌘K「Reload desktop plugins」重扫。
+- **旧 Web Dashboard（已弃用）**：重启 `hermes dashboard`，面板右上角 profile 选对应 profile，页签 `/nikke` 出现在 Skills 之后（插件 API 在启动时挂载）。
 
 无需安装 `nikke-tracker` 技能。
 

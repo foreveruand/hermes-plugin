@@ -63,7 +63,10 @@ function TierBadge({ tier, trend }) {
   );
 }
 
-const CharacterCard = React.memo(function CharacterCardImpl({ character, onOpen, onToggleFavorite, opening }) {
+// No React.memo here: module-level React.* calls run before the desktop
+// bundle's React injection (see desktop-bootstrap.js), and the wall
+// re-renders are cheap enough without memoization.
+function CharacterCard({ character, onOpen, onToggleFavorite, opening }) {
   const c = character;
   const score = percent(c.score);
   return (
@@ -131,7 +134,7 @@ const CharacterCard = React.memo(function CharacterCardImpl({ character, onOpen,
       </div>
     </div>
   );
-});
+}
 
 function Queue({ characters, onOpen }) {
   const queue = favoriteQueue(characters).slice(0, 5);

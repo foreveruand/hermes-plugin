@@ -10,7 +10,7 @@ import { Detail, storeDetail } from "./detail.jsx";
 import { Teams } from "./teams.jsx";
 import { summaryFromPayload } from "./util.js";
 
-function App() {
+export function App() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -306,4 +306,9 @@ function App() {
   );
 }
 
-window.__HERMES_PLUGINS__.register("nikke-tracker", App);
+// Dashboard host registration. The Desktop/Webapp bundle (desktop-entry.jsx)
+// imports App directly and registers through the plugin SDK instead, where
+// window.__HERMES_PLUGINS__ does not exist.
+if (typeof window !== "undefined" && window.__HERMES_PLUGINS__ && typeof window.__HERMES_PLUGINS__.register === "function") {
+  window.__HERMES_PLUGINS__.register("nikke-tracker", App);
+}

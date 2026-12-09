@@ -1,5 +1,5 @@
 name: nikke-tracker
-version: "0.2.4"
+version: "0.2.5"
 description: "Self-contained NIKKE progression wall: character posters, tier-based gear affix editor with batched save, reroll advice, team references, and GameKee rating/evaluation sync. Bundles its own targets/advisor/markdown renderer; UI/API live in dashboard/."
 author: "foreveruand"
 provides_tools: []

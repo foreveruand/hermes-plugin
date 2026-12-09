@@ -7,6 +7,7 @@ these handlers only translate exceptions to HTTP status codes.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import logging
 from pathlib import Path
@@ -158,11 +159,19 @@ def fetch_portrait(body: dict[str, Any] = Body(...)):
 
 
 @router.get("/portrait/{key}")
-def portrait(key: str):
+def portrait(key: str, format: str = ""):
     try:
         path, mime = core.portrait_file(key)
     except core.NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if format == "base64":
+        # The Desktop/Webapp transport (ctx.rest) speaks JSON; serving the
+        # portrait as a data URL lets the same UI code render it there.
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        return {
+            "data_url": f"data:{mime};base64,{encoded}",
+            "content_type": mime,
+        }
     return FileResponse(
         path,
         media_type=mime,

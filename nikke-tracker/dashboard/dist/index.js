@@ -1,21 +1,17 @@
 (() => {
-  // dashboard/src/sdk.js
-  var SDK = window.__HERMES_PLUGIN_SDK__;
-  if (!SDK) {
-    throw new Error("Hermes Plugin SDK not found (window.__HERMES_PLUGIN_SDK__)");
-  }
-  var React = SDK.React;
-  var hooks = SDK.hooks || {};
-  var useState = hooks.useState;
-  var useEffect = hooks.useEffect;
-  var useMemo = hooks.useMemo;
-  var useRef = hooks.useRef;
-  var useCallback = hooks.useCallback;
-  var cn = SDK.utils && SDK.utils.cn || ((...parts) => parts.filter(Boolean).join(" "));
-  var fetchJSON = SDK.fetchJSON;
-  var authedFetch = SDK.authedFetch;
+  // nikke-tracker/dashboard/src/sdk.js
+  var winSDK = typeof window !== "undefined" ? window.__HERMES_PLUGIN_SDK__ : null;
+  var React = winSDK ? winSDK.React : null;
+  var hooks = winSDK && winSDK.hooks || {};
+  var useState = hooks.useState || null;
+  var useEffect = hooks.useEffect || null;
+  var useMemo = hooks.useMemo || null;
+  var useRef = hooks.useRef || null;
+  var useCallback = hooks.useCallback || null;
+  var fetchJSON = winSDK && winSDK.fetchJSON ? winSDK.fetchJSON : () => Promise.reject(new Error("Hermes Plugin SDK transport not ready"));
+  var authedFetch = winSDK && winSDK.authedFetch ? winSDK.authedFetch : () => Promise.reject(new Error("Hermes Plugin SDK transport not ready"));
 
-  // dashboard/src/api.js
+  // nikke-tracker/dashboard/src/api.js
   var API = "/api/plugins/nikke-tracker";
   async function call(path, init) {
     try {
@@ -82,7 +78,7 @@
     return res.blob();
   }
 
-  // dashboard/src/util.js
+  // nikke-tracker/dashboard/src/util.js
   var TIER_ORDER = {
     T0: 0,
     "T0.5": 1,
@@ -187,7 +183,7 @@
     return String(text).replace(/有效词条\s*(\d+)\/\d+/g, "\u6709\u6548\u8BCD\u6761 $1");
   }
 
-  // dashboard/src/portrait.jsx
+  // nikke-tracker/dashboard/src/portrait.jsx
   var cache = /* @__PURE__ */ new Map();
   var inflight = /* @__PURE__ */ new Map();
   function Portrait({ name, element, portrait, className }) {
@@ -254,7 +250,7 @@
     );
   }
 
-  // dashboard/src/wall.jsx
+  // nikke-tracker/dashboard/src/wall.jsx
   function Ring({ score, grade, size = 48, stroke = 4 }) {
     const pct = percent(score);
     if (pct === null) return null;
@@ -299,7 +295,7 @@
       arrow ? /* @__PURE__ */ React.createElement("em", { className: "nt-tier-trend" }, arrow) : null
     );
   }
-  var CharacterCard = React.memo(function CharacterCardImpl({ character, onOpen, onToggleFavorite, opening }) {
+  function CharacterCard({ character, onOpen, onToggleFavorite, opening }) {
     const c = character;
     const score = percent(c.score);
     return /* @__PURE__ */ React.createElement(
@@ -343,7 +339,7 @@
       ) : null, c.owned ? /* @__PURE__ */ React.createElement(Ring, { score: c.score, grade: c.grade }) : /* @__PURE__ */ React.createElement("span", { className: "nt-unowned-badge" }, "\u70B9\u51FB\u52A0\u5165"), opening ? /* @__PURE__ */ React.createElement("span", { className: "nt-opening" }, "\u52A0\u5165\u4E2D\u2026") : null, /* @__PURE__ */ React.createElement("span", { className: "nt-element-dot", style: { background: elementColor(c.element) } })),
       /* @__PURE__ */ React.createElement("div", { className: "nt-card-body" }, /* @__PURE__ */ React.createElement("div", { className: "nt-card-name", title: c.name }, c.name), /* @__PURE__ */ React.createElement("div", { className: "nt-card-meta" }, c.element, " \xB7 ", c.class, " \xB7 ", c.burst), /* @__PURE__ */ React.createElement("div", { className: "nt-card-foot" }, c.owned ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "nt-grade nt-grade-" + (c.grade || "unknown") }, c.grade || "\u2014"), /* @__PURE__ */ React.createElement("span", { className: "nt-affix-count" }, "\u8BCD\u6761 ", c.effective)) : /* @__PURE__ */ React.createElement("span", { className: "nt-muted" }, "\u70B9\u51FB\u52A0\u5165\u5E76\u67E5\u770B")))
     );
-  });
+  }
   function Queue({ characters, onOpen }) {
     const queue = favoriteQueue(characters).slice(0, 5);
     if (!queue.length) {
@@ -457,7 +453,7 @@
     ))), /* @__PURE__ */ React.createElement("div", { className: "nt-footnote" }, "\u8BCD\u6761\u767E\u5206\u6BD4\u7684\u6EE1\u503C\u4E0A\u9650\u89C1 ", /* @__PURE__ */ React.createElement("span", { className: "nt-mono" }, "references/affix_tiers.json"), "\uFF1B\u88C5\u5907\u5F3A\u5316\u7B49\u7EA7\u53EA\u5F71\u54CD\u767D\u503C\uFF0C\u4E0D\u53C2\u4E0E\u6D17\u6761\u5EFA\u8BAE\u3002"));
   }
 
-  // dashboard/src/gear.jsx
+  // nikke-tracker/dashboard/src/gear.jsx
   var SLOT_LABELS = { head: "\u5934\u90E8", body: "\u8EAB\u8EAF", arm: "\u81C2\u90E8", leg: "\u817F\u90E8" };
   var SLOT_KEYS = ["head", "body", "arm", "leg"];
   function normalisePiece(piece) {
@@ -722,7 +718,7 @@
     ))));
   }
 
-  // dashboard/src/detail.jsx
+  // nikke-tracker/dashboard/src/detail.jsx
   function BigRing({ score, grade }) {
     const pct = percent(score);
     if (pct === null) return null;
@@ -1288,7 +1284,7 @@
     );
   }
 
-  // dashboard/src/teams.jsx
+  // nikke-tracker/dashboard/src/teams.jsx
   function Block({ block }) {
     if (block.type === "heading") {
       const Tag = "h" + Math.min(6, Math.max(2, block.level || 2));
@@ -1340,7 +1336,7 @@
     )), tab === "interception" ? /* @__PURE__ */ React.createElement(TeamDoc, { doc: data && data.interception, tone: "interception" }) : /* @__PURE__ */ React.createElement(TeamDoc, { doc: data && data.solo_raid, tone: "solo" }));
   }
 
-  // dashboard/src/index.jsx
+  // nikke-tracker/dashboard/src/index.jsx
   function App() {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -1578,5 +1574,7 @@
       }
     ) : null, /* @__PURE__ */ React.createElement("div", { className: "nt-toasts", "aria-live": "polite" }, toasts.map((item) => /* @__PURE__ */ React.createElement("div", { key: item.id, className: "nt-toast nt-toast-" + item.tone }, item.message))));
   }
-  window.__HERMES_PLUGINS__.register("nikke-tracker", App);
+  if (typeof window !== "undefined" && window.__HERMES_PLUGINS__ && typeof window.__HERMES_PLUGINS__.register === "function") {
+    window.__HERMES_PLUGINS__.register("nikke-tracker", App);
+  }
 })();

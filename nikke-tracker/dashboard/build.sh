@@ -18,3 +18,14 @@ fi
   --outfile="$here/dist/index.js"
 cp "$here/src/styles.css" "$here/dist/style.css"
 echo "built $here/dist/index.js"
+# Desktop/Webapp half: same components, ESM bundle. react and
+# @hermes/plugin-sdk stay external — the runtime loader rewrites both to
+# live shims. CSS is inlined as text and injected by the entry on register.
+mkdir -p "$here/../desktop"
+"$esbuild" "$here/src/desktop-entry.jsx" \
+  --bundle --format=esm --target=es2020 \
+  --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment \
+  --external:@hermes/plugin-sdk --external:react \
+  --loader:.css=text \
+  --outfile="$here/../desktop/plugin.js"
+echo "built $here/../desktop/plugin.js"
