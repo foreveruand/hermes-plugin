@@ -93,10 +93,11 @@ async def test_scheduler_fetch_and_delivery(tmp_path):
     await db.close()
 
 
-def test_gateway_process_detection(tmp_path):
+def test_gateway_process_detection(tmp_path, monkeypatch):
     import os
 
     from plugins.airss import _is_gateway_process
+    from plugins.airss.process_lock import ProcessLock
 
     assert _is_gateway_process(tmp_path) is False
 
@@ -105,9 +106,15 @@ def test_gateway_process_detection(tmp_path):
     assert _is_gateway_process(tmp_path) is False
 
     lock.write_text(json.dumps({"pid": os.getpid(), "kind": "hermes-gateway"}), encoding="utf-8")
+    assert _is_gateway_process(tmp_path) is False
+    guard = ProcessLock(lock, offset=1024 * 1024 if os.name == "nt" else 0)
+    assert guard.try_acquire()
     assert _is_gateway_process(tmp_path) is True
 
     lock.write_text(json.dumps({"pid": os.getppid(), "kind": "hermes-gateway"}), encoding="utf-8")
+    monkeypatch.delenv("HERMES_PLUGIN_HOST_PROCESS", raising=False)
+    assert _is_gateway_process(tmp_path) is False
+    monkeypatch.setenv("HERMES_PLUGIN_HOST_PROCESS", "1")
     assert _is_gateway_process(tmp_path) is True
 
     lock.write_text(json.dumps({"pid": 2147483647, "kind": "hermes-gateway"}), encoding="utf-8")
@@ -115,6 +122,7 @@ def test_gateway_process_detection(tmp_path):
 
     lock.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
     assert _is_gateway_process(tmp_path) is False
+    guard.release()
 
 
 @pytest.mark.asyncio
@@ -152,20 +160,21 @@ async def test_manual_fetch_request_runs_once(tmp_path):
         "manual_fetch_request",
         json.dumps({"requested_at": "2026-11-30T00:00:00+00:00"}),
     )
-    await scheduler._handle_manual_fetch()
+    ref = scheduler.jobs.board_fetch(legacy_only=True)
+    await scheduler._handle_jobs()
 
-    status = json.loads(await db.get_board_config("manual_fetch_status"))
+    assert json.loads(await db.get_board_config("manual_fetch_status")) == ref
+    status = scheduler.jobs.get(ref["job_id"])
     assert status["state"] == "done"
-    assert status["requested_at"] == "2026-11-30T00:00:00+00:00"
-    assert status["fetched"] == 1
-    assert status["new_articles"] == 1
-    assert status["failed"] == 0
+    assert ref["requested_at"] == "2026-11-30T00:00:00+00:00"
+    assert len(status["result"]["subscriptions"]) == 1
+    assert status["result"]["total_new_articles"] == 1
+    assert status["result"]["failed"] == 0
     assert await db.get_board_config("manual_fetch_request") is None
 
-    # 没有新请求时不会再抓一遍（finished_at 不变）
-    await scheduler._handle_manual_fetch()
-    again = json.loads(await db.get_board_config("manual_fetch_status"))
-    assert again["finished_at"] == status["finished_at"]
+    assert scheduler.jobs.board_fetch(legacy_only=True) is None
+    await scheduler._handle_jobs()
+    assert scheduler.jobs.get(ref["job_id"]) == status
 
     await db.close()
 

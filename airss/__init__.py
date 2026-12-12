@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -15,6 +14,7 @@ from .delivery import MessageDelivery
 from .digest import DigestService
 from .fetcher import RSSFetcher
 from .filter import AIFilterService
+from .process_lock import ProcessLock
 from .scheduler import RSSScheduler
 from .telegram_ui import wire_telegram_handlers
 from .tools import register_all_tools
@@ -51,9 +51,26 @@ def _is_gateway_process(profile_dir: Path) -> bool:
     if not isinstance(record, dict):
         return False
     pid = record.get("pid")
-    if record.get("kind") != "hermes-gateway" or not isinstance(pid, int) or pid <= 0:
+    if (
+        record.get("kind") != "hermes-gateway"
+        or record.get("purpose")
+        or type(pid) is not int
+        or pid <= 0
+    ):
         return False
-    return pid == os.getpid() or pid == os.getppid()
+    eligible = pid == os.getpid() or (
+        pid == os.getppid()
+        and os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1"
+    )
+    if not eligible:
+        return False
+    # The record remains on disk after a gateway exits. Only a live gateway
+    # holding the profile lock authorizes the business worker to run.
+    try:
+        # Hermes locks a byte beyond the JSON record on Windows.
+        return ProcessLock(profile_dir / "gateway.lock", offset=1024 * 1024).held()
+    except OSError:
+        return False
 
 
 def _register_aux_tasks(ctx) -> dict:
@@ -110,7 +127,8 @@ def register(ctx) -> None:
                 cfg_data[section] = val
     config = AIRSSConfig.from_dict(cfg_data)
 
-    data_dir = _profile_dir() / "data" / "airss"
+    profile_dir = _profile_dir()
+    data_dir = profile_dir / "data" / "airss"
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "rss.db"
 
@@ -134,7 +152,7 @@ def register(ctx) -> None:
         db,
         config,
         llm_facade=getattr(ctx, "llm", None),
-        profile_dir=_profile_dir(),
+        profile_dir=profile_dir,
         aux_task=aux_tasks.get("filter"),
     )
     digest_service = DigestService(
@@ -151,35 +169,33 @@ def register(ctx) -> None:
         delivery=delivery,
         filter_service=filter_service,
         digest_service=digest_service,
+        profile_dir=profile_dir,
+        owner_check=lambda: _is_gateway_process(profile_dir),
     )
 
     # Register Agent tools
-    register_all_tools(ctx, db, scheduler, fetcher, config)
+    register_all_tools(ctx, db, scheduler, fetcher)
 
     # Register Slash commands
-    register_all_commands(ctx, db, scheduler, fetcher, config)
+    register_all_commands(ctx, db, scheduler, config)
 
-    # Register Telegram platform handlers
-    if hasattr(ctx, "register_telegram_handler"):
-        ctx.register_telegram_handler(
-            lambda native, adapter: wire_telegram_handlers(
-                native, adapter, db, scheduler
-            )
-        )
-    elif hasattr(ctx, "register_platform_handler"):
-        ctx.register_platform_handler(
-            "telegram",
-            lambda native, adapter: wire_telegram_handlers(
-                native, adapter, db, scheduler
-            ),
-        )
+    # The isolated ctx advertises native SDK methods via hasattr, but calling
+    # either one raises PluginHostUnsupported and aborts registration entirely.
+    if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") != "1":
+        def wire_telegram(native, adapter):
+            return wire_telegram_handlers(native, adapter, db, scheduler)
+
+        if hasattr(ctx, "register_telegram_handler"):
+            ctx.register_telegram_handler(wire_telegram)
+        elif hasattr(ctx, "register_platform_handler"):
+            ctx.register_platform_handler("telegram", wire_telegram)
 
     # 只有 gateway（或其插件宿主子进程）运行抓取/定时总结；面板和一次性 CLI
     # 进程只提供工具与 dashboard 路由。
-    if _is_gateway_process(_profile_dir()):
+    if _is_gateway_process(profile_dir):
         scheduler.start()
         if hasattr(ctx, "on_unload"):
-            ctx.on_unload(lambda: scheduler.stop())
+            ctx.on_unload(scheduler.stop)
     else:
         logger.info(
             "AIRSS scheduler not started in pid=%d: only the profile gateway runs fetches and digests",
@@ -189,5 +205,5 @@ def register(ctx) -> None:
     logger.info(
         "Hermes AIRSS plugin registered successfully (pid=%d, profile=%s)",
         os.getpid(),
-        _profile_dir(),
+        profile_dir,
     )

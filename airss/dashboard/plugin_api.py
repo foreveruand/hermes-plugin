@@ -39,20 +39,14 @@ groups 配置。
 from __future__ import annotations
 
 import importlib.util
-import ipaddress
 import json
 import os
 import re
-import socket
 import sqlite3
 from datetime import datetime, timezone
 from html import escape as _html_escape
-from html import unescape as _html_unescape
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree
 
 from fastapi import APIRouter, Body, HTTPException
@@ -60,15 +54,15 @@ from fastapi import APIRouter, Body, HTTPException
 router = APIRouter()
 
 
-def _load_media_module():
-    """RSS 媒体解析在插件根目录 media.py，与 fetcher 共用同一份实现。
+def _load_plugin_module(name):
+    """从插件根目录加载独立模块。
 
     dashboard 按文件路径加载本模块（不是 airss 包的一部分），所以这里也按
     文件路径加载，不依赖 sys.path 上有插件目录；也不注册进 sys.modules，
     避免多 profile 同进程时拿到别的 profile 的副本。
     """
-    path = Path(__file__).resolve().parent.parent / "media.py"
-    spec = importlib.util.spec_from_file_location("airss_media", path)
+    path = Path(__file__).resolve().parent.parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"airss_{name}", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
@@ -76,7 +70,14 @@ def _load_media_module():
     return module
 
 
-media = _load_media_module()
+media = _load_plugin_module("media")
+jobs = _load_plugin_module("jobs")
+process_lock = _load_plugin_module("process_lock")
+schema = _load_plugin_module("schema")
+
+
+def _job_queue():
+    return jobs.JobQueue(_db_path())
 
 
 # ---------------------------------------------------------------------------
@@ -104,150 +105,27 @@ def _db_path() -> Path:
     return _profile_dir() / "data" / "airss" / "rss.db"
 
 
+def _ensure_columns(conn: sqlite3.Connection, table: str, definitions: dict) -> None:
+    """Older installations can be migrated concurrently by dashboard and gateway."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(" + table + ")")}
+    if not columns:
+        return
+    for column, definition in definitions.items():
+        if column in columns:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
 def _ensure_board_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS board_state (
-            article_id INTEGER PRIMARY KEY,
-            read_at TEXT,
-            feedback INTEGER NOT NULL DEFAULT 0,
-            starred INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS board_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-        """
-    )
-    # 阅读器扩展表（与数据库本体共用 rss.db；只服务面板，不参与推送）。
-    # article_notes：每篇文章一条站内注解。
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS article_notes (
-            id INTEGER PRIMARY KEY,
-            article_id INTEGER NOT NULL,
-            note_text TEXT,
-            created_at TEXT,
-            UNIQUE(article_id)
-        )
-        """
-    )
-    # translate_config：按订阅保存默认目标语言、是否自动翻译与翻译模型。
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS translate_config (
-            subscription_id INTEGER PRIMARY KEY,
-            target_language TEXT,
-            auto_translate BOOLEAN DEFAULT 0,
-            model TEXT,
-            created_at TEXT
-        )
-        """
-    )
-    # article_translations：翻译结果按（文章, 语言）缓存，重复打开不再调 LLM。
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS article_translations (
-            id INTEGER PRIMARY KEY,
-            article_id INTEGER NOT NULL,
-            target_language TEXT NOT NULL,
-            translated_title TEXT,
-            translated_content TEXT,
-            created_at TEXT,
-            UNIQUE(article_id, target_language)
-        )
-        """
-    )
-    # article_covers：RSS 没给图/视频的条目，按目标页元数据解析出的
-    # 封面与嵌入播放器缓存。status: ok（已解析）| failed（不再反复请求）
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS article_covers (
-            article_id INTEGER PRIMARY KEY,
-            image_url TEXT,
-            status TEXT,
-            embed_url TEXT,
-            fetched_at TEXT
-        )
-        """
-    )
-    # 老库迁移：article_covers 早期版本没有 embed_url 列
-    cover_cols = [r[1] for r in conn.execute("PRAGMA table_info(article_covers)")]
-    if cover_cols and "embed_url" not in cover_cols:
-        conn.execute("ALTER TABLE article_covers ADD COLUMN embed_url TEXT")
-    # 老库迁移：articles 早期版本没有 duplicate_of 列（跨订阅判重标记）。
-    article_cols = [r[1] for r in conn.execute("PRAGMA table_info(articles)")]
-    if article_cols and "duplicate_of" not in article_cols:
-        conn.execute("ALTER TABLE articles ADD COLUMN duplicate_of INTEGER DEFAULT NULL")
-    # 老库迁移：board_state 早期版本没有 starred 列
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(board_state)")]
-    if cols and "starred" not in cols:
-        conn.execute(
-            "ALTER TABLE board_state ADD COLUMN starred INTEGER NOT NULL DEFAULT 0"
-        )
-    # 老库迁移：subscriptions 早期版本没有 visible_in_panel 列。
-    # 只影响面板展示，默认 1 让现有订阅保持可见；Gateway 推送不受影响。
-    sub_cols = [r[1] for r in conn.execute("PRAGMA table_info(subscriptions)")]
-    if sub_cols and "visible_in_panel" not in sub_cols:
-        conn.execute(
-            "ALTER TABLE subscriptions "
-            "ADD COLUMN visible_in_panel INTEGER NOT NULL DEFAULT 1"
-        )
-    # 老库迁移：订阅源级 AI 过滤配置（原为订阅者个人配置）。
-    if sub_cols and "ai_filter_enabled" not in sub_cols:
-        conn.execute(
-            "ALTER TABLE subscriptions ADD COLUMN ai_filter_enabled INTEGER NOT NULL DEFAULT 0"
-        )
-    if sub_cols and "ai_filter_prompt" not in sub_cols:
-        conn.execute("ALTER TABLE subscriptions ADD COLUMN ai_filter_prompt TEXT DEFAULT NULL")
-    if sub_cols and "ai_filter_ref_count" not in sub_cols:
-        conn.execute(
-            "ALTER TABLE subscriptions ADD COLUMN ai_filter_ref_count INTEGER NOT NULL DEFAULT 0"
-        )
-    # ai_request_log：AI 总结 / 过滤请求日志；由 airss 本体写入，面板只读。
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ai_request_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            provider TEXT DEFAULT '',
-            model TEXT DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'ok',
-            error TEXT DEFAULT '',
-            duration_ms INTEGER DEFAULT 0,
-            group_id INTEGER,
-            subscription_id INTEGER,
-            batch_index INTEGER,
-            article_count INTEGER DEFAULT 0,
-            duplicate_count INTEGER DEFAULT 0,
-            system_prompt TEXT DEFAULT '',
-            prompt TEXT DEFAULT '',
-            output TEXT DEFAULT '',
-            truncated INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ai_request_log_created "
-        "ON ai_request_log(created_at DESC)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ai_request_log_kind ON ai_request_log(kind)"
-    )
-    # 老库迁移：translate_config 早期版本没有翻译模型列。
-    tc_cols = [r[1] for r in conn.execute("PRAGMA table_info(translate_config)")]
-    if tc_cols and "model" not in tc_cols:
-        conn.execute("ALTER TABLE translate_config ADD COLUMN model TEXT")
-    # 老库迁移：groups 早期版本没有分组总结模型覆盖列。
-    group_cols = [r[1] for r in conn.execute("PRAGMA table_info(groups)")]
-    if group_cols and "summary_model" not in group_cols:
-        conn.execute("ALTER TABLE groups ADD COLUMN summary_model TEXT DEFAULT NULL")
-    conn.commit()
+    conn.executescript(schema.BOARD_SCHEMA)
+    for table, definitions in schema.MIGRATIONS.items():
+        _ensure_columns(conn, table, definitions)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone():
+        conn.executescript(schema.DRAIN_SCHEMA)
 
 
 def _get_board_config(conn: sqlite3.Connection, key: str):
@@ -260,7 +138,7 @@ def _get_board_config(conn: sqlite3.Connection, key: str):
     return row[0] if row else None
 
 
-def _set_board_config(conn: sqlite3.Connection, key: str, value) -> None:
+def _write_board_config(conn: sqlite3.Connection, key: str, value) -> None:
     if value is None:
         conn.execute("DELETE FROM board_config WHERE key = ?", (key,))
     else:
@@ -269,17 +147,15 @@ def _set_board_config(conn: sqlite3.Connection, key: str, value) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+
+def _set_board_config(conn: sqlite3.Connection, key: str, value) -> None:
+    _write_board_config(conn, key, value)
     conn.commit()
 
 
 # 阅读偏好：滚动已读默认开（与旧版 localStorage 缺省值一致）。
 _READING_SCROLL_KEY = "reading_scroll_read"
-
-# 手动抓取桥：gateway 里的 scheduler 独占抓取与推送，面板进程碰不到它。
-# 面板只写一条请求（带 requested_at），scheduler 每个轮询周期原子取走并执行，
-# 结果写回 manual_fetch_status；两边都只读写 board_config，不新增表。
-_MANUAL_FETCH_REQUEST_KEY = "manual_fetch_request"
-_MANUAL_FETCH_STATUS_KEY = "manual_fetch_status"
 
 
 def _default_reading_settings() -> dict:
@@ -335,6 +211,7 @@ _SUB_CONFIG_FIELDS = (
     "interval",
     "ai_summary_enabled",
     "ai_filter_enabled",
+    "ai_filter_batch_enabled",
     "ai_filter_prompt",
     "ai_filter_ref_count",
     "enable_proxy",
@@ -348,17 +225,45 @@ _SUB_CONFIG_FIELDS = (
 _SUB_SELECT = (
     "id, name, url, interval, source_group_id, cookies, black_keyword, "
     "content_to_remove, max_image_number, ai_summary_enabled, "
-    "ai_filter_enabled, ai_filter_prompt, ai_filter_ref_count, "
+    "ai_filter_enabled, ai_filter_batch_enabled, ai_filter_prompt, ai_filter_ref_count, "
+    "(SELECT value FROM board_config WHERE key = 'ai_filter_batch_size') AS batch_size, "
+    "(SELECT COUNT(*) FROM articles ready WHERE ready.subscription_id = subscriptions.id "
+    "AND ready.ai_filter_batch_state = 1 AND ready.id > COALESCE(ai_filter_drain_through_id, 0) "
+    "AND reviewable_title(ready.title) AND ready.ai_filter_checked_at IS NULL) AS ready_count, "
+    "(SELECT COUNT(*) FROM articles _batch_pending "
+    "WHERE _batch_pending.subscription_id = subscriptions.id "
+    "AND _batch_pending.ai_filter_batch_state = 1) AS ai_filter_batch_pending_count, "
+    "(SELECT COUNT(*) FROM articles _batch_blank "
+    "WHERE _batch_blank.subscription_id = subscriptions.id "
+    "AND _batch_blank.ai_filter_batch_state = 1 "
+    "AND NOT reviewable_title(_batch_blank.title)) AS ai_filter_batch_untitled_count, "
+    "(SELECT COUNT(*) FROM articles _batch_retry "
+    "WHERE _batch_retry.subscription_id = subscriptions.id "
+    "AND _batch_retry.ai_filter_batch_state = 1 "
+    "AND _batch_retry.ai_filter_checked_at IS NOT NULL) AS ai_filter_batch_retry_count, "
     "enable_proxy, stop, visible_in_panel, error_count, last_fetch"
 )
 
 _BOOL_SUB_FIELDS = {
     "ai_summary_enabled",
     "ai_filter_enabled",
+    "ai_filter_batch_enabled",
     "enable_proxy",
     "stop",
     "visible_in_panel",
 }
+
+
+def _batch_pending_reason(row: sqlite3.Row) -> str:
+    """Explain why held articles are still waiting (empty when nothing is held)."""
+    reasons = []
+    untitled = row["ai_filter_batch_untitled_count"] or 0
+    retry = row["ai_filter_batch_retry_count"] or 0
+    if untitled:
+        reasons.append(f"{untitled} 篇缺少标题，无法送审")
+    if retry:
+        reasons.append(f"{retry} 篇上次审核失败，等待重试")
+    return "；".join(reasons)
 
 
 def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
@@ -376,6 +281,11 @@ def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
         "max_image_number": row["max_image_number"] or 0,
         "ai_summary_enabled": bool(row["ai_summary_enabled"]),
         "ai_filter_enabled": bool(row["ai_filter_enabled"]),
+        "ai_filter_batch_enabled": bool(row["ai_filter_batch_enabled"]),
+        "ai_filter_batch_pending_count": row["ai_filter_batch_pending_count"] or 0,
+        "ai_filter_batch_size": schema.batch_size(row["batch_size"]),
+        "ai_filter_batch_ready_count": row["ready_count"],
+        "ai_filter_batch_pending_reason": _batch_pending_reason(row),
         "ai_filter_prompt": row["ai_filter_prompt"] or "",
         "ai_filter_ref_count": row["ai_filter_ref_count"] or 0,
         "enable_proxy": bool(row["enable_proxy"]),
@@ -441,6 +351,20 @@ def _get_subscription(conn: sqlite3.Connection, sub_id: int):
     ).fetchone()
 
 
+def _current_ai_filter_batch_size(conn: sqlite3.Connection) -> int:
+    return schema.batch_size(_get_board_config(conn, "ai_filter_batch_size"))
+
+
+def _validate_ai_filter_mode(
+    conn: sqlite3.Connection, ai_filter_enabled: int, batch_enabled: int
+) -> None:
+    if ai_filter_enabled and batch_enabled and _current_ai_filter_batch_size(conn) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="ai_filter_batch_size must be positive when AI batch filtering is enabled",
+        )
+
+
 # 与 airss/digest.py 的 DEFAULT_SYSTEM_PROMPT 保持一致（展板进程无法直接
 # import 插件本体，这里存一份只读副本，仅用于面板展示与「恢复默认」对照）。
 DEFAULT_SUMMARY_PROMPT = (
@@ -466,157 +390,13 @@ def _connect() -> Optional[sqlite3.Connection]:
         return None
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.create_function("reviewable_title", 1, schema.reviewable_title)
     _ensure_board_table(conn)
     return conn
 
 
-# 插件加载时若库已存在，先把 board_state 建好（失败不影响后续请求里的懒建）。
-try:
-    _boot_conn = _connect()
-    if _boot_conn is not None:
-        _boot_conn.close()
-except Exception:
-    pass
-
-
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _clean_image_url(value) -> str:
-    """老库里可能存着 HTML 实体（&amp; → &），读取时统一还原。
-
-    相对地址无法判断基准，直接丢弃；视频文件由 media 模块过滤。
-    """
-    return media.image_or_player_url(_html_unescape(str(value or ""))) or ""
-
-
-def _content_cover(raw) -> Optional[str]:
-    """文章正文里的第一张图；视频条目退回 <video poster>。"""
-    images = media.content_images(str(raw or ""), limit=1)
-    return images[0] if images else None
-
-
-def _parse_image_urls(raw) -> list:
-    """image_urls 的实际存储格式以 airss/database.py 为准：'|||'.join(...)。
-
-    同时兼容 JSON 数组字符串与单个裸 URL；读取时统一还原 HTML 实体，
-    这样老库里带 `&amp;` 的记录也能正常显示。
-    """
-    if not raw:
-        return []
-    text = str(raw).strip()
-    if not text:
-        return []
-    values = []
-    if text.startswith("["):
-        try:
-            data = json.loads(text)
-            if isinstance(data, list):
-                values = [str(u) for u in data if u]
-        except Exception:
-            pass
-    if not values:
-        values = text.split("|||")
-    urls = []
-    for value in values:
-        url = _clean_image_url(value)
-        if url and url not in urls:
-            urls.append(url)
-    return urls
-
-
-# ---------------------------------------------------------------------------
-# 正文 HTML 清洗（只用标准库）：去掉危险标签及其内容、on* 属性、javascript: 链接
-# ---------------------------------------------------------------------------
-
-_DROP_WITH_CONTENT = {"script", "iframe", "style", "object", "form"}
-_DROP_TAG_ONLY = {"embed", "link", "meta", "base"}
-_VOID_TAGS = {
-    "area", "base", "br", "col", "embed", "hr", "img", "input",
-    "link", "meta", "param", "source", "track", "wbr",
-}
-_URL_ATTRS = {"href", "src", "xlink:href", "action", "formaction"}
-
-
-class _Sanitizer(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._out: list = []
-        self._skip = 0  # 位于被删标签（含内容）内部的深度
-
-    def _clean_attrs(self, attrs) -> list:
-        cleaned = []
-        for name, value in attrs:
-            lname = (name or "").lower()
-            if lname.startswith("on"):
-                continue
-            if value is not None and lname in _URL_ATTRS:
-                v = value.strip().lower()
-                if v.startswith("javascript:") or v.startswith("vbscript:"):
-                    continue
-            cleaned.append((lname, value))
-        return cleaned
-
-    @staticmethod
-    def _render_attrs(attrs) -> str:
-        parts = []
-        for name, value in attrs:
-            if value is None:
-                parts.append(" " + name)
-            else:
-                parts.append(' %s="%s"' % (name, _html_escape(value, quote=True)))
-        return "".join(parts)
-
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        if self._skip:
-            if tag in _DROP_WITH_CONTENT:
-                self._skip += 1
-            return
-        if tag in _DROP_WITH_CONTENT:
-            self._skip = 1
-            return
-        if tag in _DROP_TAG_ONLY:
-            return
-        self._out.append("<" + tag + self._render_attrs(self._clean_attrs(attrs)) + ">")
-
-    def handle_startendtag(self, tag, attrs):
-        tag = tag.lower()
-        if self._skip or tag in _DROP_WITH_CONTENT or tag in _DROP_TAG_ONLY:
-            return
-        self._out.append("<" + tag + self._render_attrs(self._clean_attrs(attrs)) + ">")
-
-    def handle_endtag(self, tag):
-        tag = tag.lower()
-        if self._skip:
-            if tag in _DROP_WITH_CONTENT:
-                self._skip -= 1
-            return
-        if tag in _DROP_WITH_CONTENT or tag in _DROP_TAG_ONLY or tag in _VOID_TAGS:
-            return
-        self._out.append("</" + tag + ">")
-
-    def handle_data(self, data):
-        if self._skip:
-            return
-        self._out.append(_html_escape(data, quote=False))
-
-    def result(self) -> str:
-        return "".join(self._out)
-
-
-def sanitize_html(raw) -> str:
-    if not raw:
-        return ""
-    parser = _Sanitizer()
-    try:
-        parser.feed(str(raw))
-        parser.close()
-    except Exception:
-        return _html_escape(str(raw), quote=False)
-    return parser.result()
 
 
 # ---------------------------------------------------------------------------
@@ -635,111 +415,6 @@ _ITEM_COLUMNS = """
     EXISTS(SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) AS delivered
 """
 
-# ---------------------------------------------------------------------------
-# 链接元数据兜底：RSS 只给标题/链接时，从目标页的 <meta> 取封面与嵌入播放器。
-# 常见视频站直接拼官方嵌入地址；其他站点退回 og:image / og:video /
-# twitter:player。抓取前校验公网 http(s)，并限制大小、超时与重定向，
-# 避免被订阅源里的链接拿去做 SSRF。
-# ---------------------------------------------------------------------------
-
-_COVER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-)
-_META_MAX_BYTES = 200_000
-_META_TIMEOUT = 8
-def _video_media(link: str):
-    """已知视频站的 (播放器地址, 缩略图)；不是视频页时返回 (None, None)。"""
-    return media.provider_video(media.http_parts(link))
-
-
-def _http_url(value: str) -> bool:
-    return media.http_parts(value or "") is not None
-
-
-def _host_is_public(host: str) -> bool:
-    if not host:
-        return False
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if not ip.is_global:
-            return False
-    return True
-
-
-def _is_safe_page_url(url: str) -> bool:
-    parts = media.http_parts(url or "")
-    return bool(parts) and _host_is_public(parts.hostname)
-
-
-class _SafeRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _is_safe_page_url(newurl):
-            raise HTTPError(newurl, code, "redirect blocked", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_SAFE_OPENER = build_opener(_SafeRedirectHandler)
-
-
-def _fetch_page_head(url: str) -> bytes:
-    """只读到 </head> 或上限为止，避免把整页大文件拉回来。"""
-    if not _is_safe_page_url(url):
-        return b""
-    req = Request(
-        url,
-        headers={
-            "User-Agent": _COVER_UA,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    try:
-        with _SAFE_OPENER.open(req, timeout=_META_TIMEOUT) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if ctype and "html" not in ctype and "xml" not in ctype:
-                return b""
-            buf = bytearray()
-            while len(buf) < _META_MAX_BYTES:
-                chunk = resp.read(32768)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if b"</head>" in bytes(buf).lower():
-                    break
-        return bytes(buf)
-    except Exception:
-        return b""
-
-
-def _fetch_page_meta(link: str):
-    """返回 (封面图 URL, 嵌入播放器 URL)；取不到返回 (None, None)。"""
-    document = _fetch_page_head(link)
-    if not document:
-        return None, None
-    return media.page_media(document.decode("utf-8", "ignore"), link)
-
-
-def _set_article_cover(conn, article_id: int, image_url, status: str, embed_url=None) -> None:
-    conn.execute(
-        "INSERT INTO article_covers (article_id, image_url, status, embed_url, fetched_at) "
-        "VALUES (?, ?, ?, ?, ?) "
-        "ON CONFLICT(article_id) DO UPDATE SET "
-        "image_url = excluded.image_url, status = excluded.status, "
-        "embed_url = excluded.embed_url, fetched_at = excluded.fetched_at",
-        (article_id, image_url, status, embed_url, _now_iso()),
-    )
-
-
 _ITEM_FROM = """
 FROM articles a
 JOIN subscriptions s ON s.id = a.subscription_id
@@ -748,11 +423,22 @@ LEFT JOIN article_covers ac ON ac.article_id = a.id
 """
 
 
+def _require_article(conn: sqlite3.Connection, article_id: int, *, content: bool = False) -> sqlite3.Row:
+    columns = "id, content" if content else "id"
+    row = conn.execute(
+        f"SELECT {columns} FROM articles WHERE id = ? AND ai_filter_batch_state != 1",
+        (article_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="article not found")
+    return row
+
+
 def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
     keys = row.keys()
     link = row["link"] or ""
     # 已知视频站由链接直接得到播放器；有的站（如 YouTube）连缩略图也能直接拼。
-    known_embed, known_thumb = _video_media(link)
+    known_embed, known_thumb = media.video_media(link)
     image = image_urls[0] if image_urls else None
     if not image and "cover_image" in keys and row["cover_image"]:
         image = row["cover_image"]
@@ -774,7 +460,7 @@ def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
         # 常见视频站直接给官方嵌入地址；其他站点等封面接口解析后补
         "video_embed": known_embed or (cached_embed or None),
         # 没有图且还没解析过：前端按需请求 /cover（任意 http(s) 链接）
-        "cover_pending": bool(not image and cover_status is None and _http_url(link)),
+        "cover_pending": bool(not image and cover_status is None and media.http_url(link)),
         "has_content": bool(row["has_content"]) if "has_content" in keys else False,
         "is_sent": bool(row["is_sent"]),
         "delivered": bool(row["delivered"]) if "delivered" in keys else False,
@@ -793,6 +479,10 @@ def _filter_clauses(
     view, group_id, subscription_id, q, include_hidden: bool = False, exclude_groups=()
 ):
     clauses, params = [], []
+    # State 1 has not been AI-reviewed yet. It is hidden in every listing regardless
+    # of view, including filtered/search results; state 0 and released state 2 retain
+    # the pre-batch behavior.
+    clauses.append("a.ai_filter_batch_state != 1")
     # 跨订阅重复的文章只在详情里可见，所有列表（含已过滤）都不显示。
     clauses.append("a.duplicate_of IS NULL")
     if view == "unread":
@@ -858,7 +548,8 @@ def board_meta():
         total = conn.execute(
             "SELECT COUNT(*) FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE s.visible_in_panel = 1 AND a.duplicate_of IS NULL" + excl_sql,
+            "WHERE s.visible_in_panel = 1 AND a.ai_filter_batch_state != 1 "
+            "AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
         unread = conn.execute(
@@ -866,7 +557,7 @@ def board_meta():
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-            "AND a.duplicate_of IS NULL "
+            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
             "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + excl_sql,
@@ -877,13 +568,14 @@ def board_meta():
             "JOIN articles a ON a.id = bs.article_id "
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "WHERE bs.starred = 1 AND s.visible_in_panel = 1 "
-            "AND a.duplicate_of IS NULL" + excl_sql,
+            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
         filtered = conn.execute(
             "SELECT COUNT(*) FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "WHERE a.ai_filter_result = 1 AND s.visible_in_panel = 1 "
+            "AND a.ai_filter_batch_state != 1 "
             "AND a.duplicate_of IS NULL" + excl_sql,
             excl_params,
         ).fetchone()[0]
@@ -894,7 +586,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-                "AND a.duplicate_of IS NULL "
+                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY a.subscription_id"
@@ -907,7 +599,7 @@ def board_meta():
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-                "AND a.duplicate_of IS NULL "
+                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
                 "GROUP BY s.source_group_id"
@@ -960,64 +652,41 @@ def board_meta():
 
 @router.post("/board/fetch-now")
 def board_fetch_now():
-    """请求 gateway 里的 scheduler 立即抓取全部订阅源。
-
-    抓取与推送只能在 gateway 进程执行（面板进程没有 scheduler），这里只落
-    一条请求；已有未处理的请求时不重复排队，返回同一条 requested_at。
-    """
+    """Share the same fetch-all job with tools and slash commands."""
     conn = _connect()
     if conn is None:
         return {"ok": False, "available": False, "error": "airss 数据库不存在"}
-    try:
-        existing = _get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY)
-        if existing:
-            try:
-                requested_at = str((json.loads(existing) or {}).get("requested_at") or "")
-            except Exception:
-                requested_at = ""
-            return {"ok": True, "pending": True, "requested_at": requested_at}
-        requested_at = _now_iso()
-        _set_board_config(
-            conn,
-            _MANUAL_FETCH_REQUEST_KEY,
-            json.dumps({"requested_at": requested_at}, ensure_ascii=False),
-        )
-        _set_board_config(
-            conn,
-            _MANUAL_FETCH_STATUS_KEY,
-            json.dumps({"state": "pending", "requested_at": requested_at}, ensure_ascii=False),
-        )
-        return {"ok": True, "pending": True, "requested_at": requested_at}
-    finally:
-        conn.close()
+    conn.close()
+    return {"ok": True, "pending": True, **_job_queue().board_fetch()}
 
 
 @router.get("/board/fetch-status")
 def board_fetch_status():
+    """Compatibility for cached clients; new clients use /board/jobs/{job_id}."""
     conn = _connect()
     if conn is None:
         return {"available": False, "state": "idle", "pending": False}
     try:
-        pending = _get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY) is not None
-        raw = _get_board_config(conn, _MANUAL_FETCH_STATUS_KEY)
-        data = {}
-        if raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    data = parsed
-            except Exception:
-                data = {}
-        data["available"] = True
-        data["pending"] = pending
-        if pending:
-            data["state"] = "pending"
-            try:
-                req = json.loads(_get_board_config(conn, _MANUAL_FETCH_REQUEST_KEY) or "{}")
-                data["requested_at"] = str(req.get("requested_at") or "")
-            except Exception:
-                pass
-        return data
+        raw = _get_board_config(conn, "manual_fetch_status")
+        try:
+            ref = json.loads(raw or "{}")
+        except ValueError:
+            ref = {}
+        data = {"available": True, "state": "idle", "pending": False}
+        if not isinstance(ref, dict):
+            return data
+        if "job_id" not in ref:
+            return {**data, **ref, "pending": ref.get("state") == "pending"}
+        job = _job_queue().get(ref["job_id"])
+        if not job:
+            return data
+        result = job["result"] or {}
+        return {
+            **ref, "available": True, "pending": job["state"] == "pending",
+            "state": "error" if job["state"] == "interrupted" else job["state"],
+            "error": job["error"], "new_articles": result.get("total_new_articles", 0),
+            "failed": result.get("failed", 0), "fetched": len(result.get("subscriptions", [])),
+        }
     finally:
         conn.close()
 
@@ -1083,7 +752,7 @@ def board_items(
             row_params + [limit, offset],
         ).fetchall()
         items = [
-            _row_to_item(r, _parse_image_urls(r["image_urls"]))
+            _row_to_item(r, media.parse_image_urls(r["image_urls"]))
             for r in rows
         ]
         return {
@@ -1103,7 +772,7 @@ def _article_brief(conn: sqlite3.Connection, article_id: int) -> Optional[dict]:
     row = conn.execute(
         "SELECT a.id, a.title, a.link, a.published_at, s.name AS subscription_name "
         "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
-        "WHERE a.id = ?",
+        "WHERE a.id = ? AND a.ai_filter_batch_state != 1",
         (article_id,),
     ).fetchone()
     if row is None:
@@ -1123,7 +792,7 @@ def _article_duplicates(conn: sqlite3.Connection, article_id: int) -> list:
         "SELECT a.id, a.title, a.link, a.published_at, a.subscription_id, "
         "s.name AS subscription_name "
         "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
-        "WHERE a.duplicate_of = ? ORDER BY a.id",
+        "WHERE a.duplicate_of = ? AND a.ai_filter_batch_state != 1 ORDER BY a.id",
         (article_id,),
     ).fetchall()
     return [
@@ -1147,15 +816,15 @@ def board_item_detail(item_id: int):
     try:
         row = conn.execute(
             "SELECT " + _ITEM_COLUMNS + ", a.image_urls, a.content, 1 AS has_content "
-            + _ITEM_FROM + " WHERE a.id = ?",
+            + _ITEM_FROM + " WHERE a.id = ? AND a.ai_filter_batch_state != 1",
             (item_id,),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="article not found")
-        image_urls = _parse_image_urls(row["image_urls"])
+        image_urls = media.parse_image_urls(row["image_urls"])
         item = _row_to_item(row, image_urls)
         item["has_content"] = bool(row["content"] and str(row["content"]).strip())
-        item["content"] = sanitize_html(row["content"])
+        item["content"] = media.sanitize_html(row["content"])
         item["image_urls"] = image_urls
         # 重复文章来源只在这里露出来，列表本身不显示重复。
         item["duplicates"] = _article_duplicates(conn, item_id)
@@ -1169,60 +838,43 @@ def board_item_detail(item_id: int):
 
 @router.post("/board/items/{item_id}/cover")
 def board_item_cover(item_id: int):
-    """解析条目的封面与嵌入播放器并缓存。
-
-    常见视频站直接由链接格式得到官方播放器；无图条目再读目标页的
-    og:image / og:video / twitter:player。结果只抓一次页面并缓存，
-    失败写 failed，之后不再重试。
-    """
+    """Return a cached cover or hand the network lookup to the owning worker."""
     conn = _connect()
     if conn is None:
         return {"ok": False, "available": False, "image_url": "", "video_embed": None}
     try:
         row = conn.execute(
-            "SELECT a.link, a.image_urls, a.content, ac.image_url, ac.status, ac.embed_url "
-            "FROM articles a "
-            "LEFT JOIN article_covers ac ON ac.article_id = a.id WHERE a.id = ?",
+            "SELECT a.link, ac.image_url, ac.status, ac.embed_url "
+            "FROM articles a LEFT JOIN article_covers ac ON ac.article_id = a.id "
+            "WHERE a.id = ? AND a.ai_filter_batch_state != 1",
             (item_id,),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="article not found")
-        link = row["link"] or ""
-        known_embed, known_thumb = _video_media(link)
-        embed = known_embed or (row["embed_url"] or "")
         if (row["status"] or "") in ("ok", "failed"):
-            # 已解析过（含失败）：只补已知站点的播放器，不再抓页面。
+            known_embed, _ = media.video_media(row["link"] or "")
             return {
                 "ok": True,
                 "image_url": row["image_url"] or "",
-                "video_embed": embed or None,
+                "video_embed": known_embed or row["embed_url"] or None,
                 "cached": True,
             }
-        # 优先用 RSS/正文里已有的图（如 Twitter 视频的 poster）；有图时
-        # 不再抓目标页（前端也只在无图时才请求 /cover）。
-        existing = _parse_image_urls(row["image_urls"])
-        image = existing[0] if existing else _content_cover(row["content"])
-        if not image and _http_url(link):
-            page_image, page_embed = _fetch_page_meta(link)
-            image = image or page_image
-            embed = embed or (page_embed or "")
-        image = image or known_thumb
-        _set_article_cover(
-            conn,
-            item_id,
-            image,
-            "ok" if (image or embed) else "failed",
-            embed or None,
-        )
-        conn.commit()
-        return {
-            "ok": True,
-            "image_url": image or "",
-            "video_embed": embed or None,
-            "cached": False,
-        }
     finally:
         conn.close()
+    job_id = _job_queue().submit("cover", {"article_id": item_id})
+    return {"pending": True, "job_id": job_id}
+
+
+@router.get("/board/jobs/{job_id}")
+def board_job_status(job_id: int):
+    if not _db_path().is_file():
+        raise HTTPException(status_code=404, detail="job not found")
+    job = _job_queue().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job["state"] in ("pending", "running"):
+        job["worker_active"] = process_lock.worker_lock(_db_path()).held()
+    return job
 
 
 @router.post("/board/items/{item_id}/read")
@@ -1231,6 +883,7 @@ def board_mark_read(item_id: int):
     if conn is None:
         return {"ok": False, "available": False}
     try:
+        _require_article(conn, item_id)
         conn.execute(
             """
             INSERT INTO board_state (article_id, read_at, feedback) VALUES (?, ?, 0)
@@ -1240,7 +893,8 @@ def board_mark_read(item_id: int):
             (item_id, _now_iso()),
         )
         conn.commit()
-        return {"ok": True}
+        row = conn.execute("SELECT read_at FROM board_state WHERE article_id = ?", (item_id,)).fetchone()
+        return {"ok": True, "article_id": item_id, "read_at": row["read_at"]}
     finally:
         conn.close()
 
@@ -1254,6 +908,7 @@ def board_set_feedback(item_id: int, payload: dict = Body(...)):
     if conn is None:
         return {"ok": False, "available": False}
     try:
+        _require_article(conn, item_id)
         conn.execute(
             """
             INSERT INTO board_state (article_id, read_at, feedback) VALUES (?, NULL, ?)
@@ -1318,7 +973,7 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-            "AND a.duplicate_of IS NULL "
+            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
             "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
             "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
             + (
@@ -1344,6 +999,7 @@ def board_set_star(item_id: int, payload: dict = Body(...)):
     if conn is None:
         return {"ok": False, "available": False}
     try:
+        _require_article(conn, item_id)
         conn.execute(
             """
             INSERT INTO board_state (article_id, read_at, feedback, starred)
@@ -1487,6 +1143,9 @@ def board_create_subscription(payload: dict = Body(...)):
         "ai_filter_enabled": _clean_sub_value(
             "ai_filter_enabled", payload.get("ai_filter_enabled", False)
         ),
+        "ai_filter_batch_enabled": _clean_sub_value(
+            "ai_filter_batch_enabled", payload.get("ai_filter_batch_enabled", False)
+        ),
         "ai_filter_prompt": _clean_sub_value(
             "ai_filter_prompt", payload.get("ai_filter_prompt", "") or ""
         ),
@@ -1505,6 +1164,10 @@ def board_create_subscription(payload: dict = Body(...)):
     if conn is None:
         return {"ok": False, "available": False}
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        _validate_ai_filter_mode(
+            conn, values["ai_filter_enabled"], values["ai_filter_batch_enabled"]
+        )
         _require_group(conn, values["source_group_id"])
         existing = conn.execute(
             "SELECT id FROM subscriptions WHERE url = ?", (values["url"],)
@@ -1534,37 +1197,41 @@ def board_create_subscription(payload: dict = Body(...)):
 def board_update_subscription(sub_id: int, payload: dict = Body(...)):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
-    sets, values = [], []
-    for key in _SUB_CONFIG_FIELDS:
-        if key not in payload:
-            continue
-        value = _clean_sub_value(key, payload[key])
-        sets.append(key + " = ?")
-        values.append(value)
-    if not sets:
+    changes = {k: _clean_sub_value(k, payload[k]) for k in _SUB_CONFIG_FIELDS if k in payload}
+    if not changes:
         raise HTTPException(status_code=400, detail="no configurable fields provided")
 
     conn = _connect()
     if conn is None:
         return {"ok": False, "available": False}
     try:
-        if _get_subscription(conn, sub_id) is None:
+        conn.execute("BEGIN IMMEDIATE")
+        before = conn.execute(
+            "SELECT ai_filter_enabled, ai_filter_batch_enabled FROM subscriptions WHERE id = ?",
+            (sub_id,),
+        ).fetchone()
+        if before is None:
             raise HTTPException(status_code=404, detail="subscription not found")
-        if "source_group_id" in payload:
-            _require_group(conn, int(payload["source_group_id"]))
-        if "url" in payload:
+        _validate_ai_filter_mode(
+            conn,
+            changes.get("ai_filter_enabled", before["ai_filter_enabled"]),
+            changes.get("ai_filter_batch_enabled", before["ai_filter_batch_enabled"]),
+        )
+        if "source_group_id" in changes:
+            _require_group(conn, changes["source_group_id"])
+        if "url" in changes:
             other = conn.execute(
                 "SELECT id FROM subscriptions WHERE url = ? AND id != ?",
-                (_clean_sub_value("url", payload["url"]), sub_id),
+                (changes["url"], sub_id),
             ).fetchone()
             if other is not None:
                 raise HTTPException(
                     status_code=409,
                     detail=f"subscription with this URL already exists (id={other['id']})",
                 )
-        values.append(sub_id)
+        sets = ", ".join(key + " = ?" for key in changes)
         conn.execute(
-            "UPDATE subscriptions SET " + ", ".join(sets) + " WHERE id = ?", values
+            f"UPDATE subscriptions SET {sets} WHERE id = ?", [*changes.values(), sub_id]
         )
         conn.commit()
         row = _get_subscription(conn, sub_id)
@@ -1572,6 +1239,9 @@ def board_update_subscription(sub_id: int, payload: dict = Body(...)):
     except sqlite3.IntegrityError as exc:
         conn.rollback()
         raise HTTPException(status_code=409, detail=str(exc))
+    except HTTPException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -1967,17 +1637,6 @@ def _clean_ai_filter_ref_count(value, default: int = 50) -> int:
     return min(num, 1000)
 
 
-def _clean_ai_filter_batch_size(value, default: int = 0) -> int:
-    """每次请求一起判断的文章数；0 = 全部一次，参考文章不计入。"""
-    try:
-        num = int(value)
-    except (TypeError, ValueError):
-        return default
-    if num < 0:
-        return 0
-    return min(num, 500)
-
-
 def _aux_filter_route() -> dict:
     """当前 Hermes auxiliary.airss_filter 路由，仅用于面板展示。"""
     block: dict = {}
@@ -2014,9 +1673,7 @@ def _get_ai_filter_settings(conn: sqlite3.Connection) -> dict:
     )
     return {
         "ref_count": ref_count,
-        "batch_size": _clean_ai_filter_batch_size(
-            _get_board_config(conn, "ai_filter_batch_size"), 0
-        ),
+        "batch_size": _current_ai_filter_batch_size(conn),
         "prompt": (_get_board_config(conn, "ai_filter_prompt") or "").strip(),
         "default_prompt": DEFAULT_FILTER_PROMPT,
         "route": _aux_filter_route(),
@@ -2034,18 +1691,37 @@ def board_set_ai_filter_settings(payload: dict = Body(...)):
     if len(prompt) > 4000:
         raise HTTPException(status_code=400, detail="prompt too long (max 4000 chars)")
     ref_count = _clean_ai_filter_ref_count(payload.get("ref_count"), 50)
-    batch_size = _clean_ai_filter_batch_size(payload.get("batch_size"), 0)
+    batch_size = None
+    if "batch_size" in payload:
+        batch_size = schema.batch_size(payload.get("batch_size"))
 
     conn = _connect()
     if conn is None:
         return {"ok": False, "available": False}
     try:
-        _set_board_config(conn, "ai_filter_ref_count", str(ref_count))
-        _set_board_config(conn, "ai_filter_batch_size", str(batch_size))
-        _set_board_config(conn, "ai_filter_prompt", prompt or None)
+        conn.execute("BEGIN IMMEDIATE")
+        if "prompt" not in payload:
+            prompt = _get_board_config(conn, "ai_filter_prompt") or ""
+        if "ref_count" not in payload:
+            ref_count = _clean_ai_filter_ref_count(_get_board_config(conn, "ai_filter_ref_count"))
+        if batch_size is None:
+            batch_size = _current_ai_filter_batch_size(conn)
+        active = conn.execute(
+            "SELECT 1 FROM subscriptions "
+            "WHERE ai_filter_enabled = 1 AND ai_filter_batch_enabled = 1 LIMIT 1"
+        ).fetchone()
+        if batch_size == 0 and active is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="ai_filter_batch_size cannot be 0 while AI batch filtering is enabled",
+            )
+        _write_board_config(conn, "ai_filter_ref_count", str(ref_count))
+        _write_board_config(conn, "ai_filter_batch_size", str(batch_size))
+        _write_board_config(conn, "ai_filter_prompt", prompt or None)
         # 旧版面板的插件级模型设置已弃用：清掉，避免误以为还在生效。
-        _set_board_config(conn, "ai_filter_model_type", None)
-        _set_board_config(conn, "ai_filter_model", None)
+        _write_board_config(conn, "ai_filter_model_type", None)
+        _write_board_config(conn, "ai_filter_model", None)
+        conn.commit()
         return {
             "ok": True,
             "ai_filter": {
@@ -2054,6 +1730,9 @@ def board_set_ai_filter_settings(payload: dict = Body(...)):
                 "prompt": prompt,
             },
         }
+    except HTTPException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -2171,6 +1850,70 @@ def board_set_ai_log_settings(payload: dict = Body(...)):
 # AI 请求日志（面板「AI 日志」页）：只读 ai_request_log，不碰其它表。
 # ---------------------------------------------------------------------------
 
+_AI_LOG_HAS_PENDING_SQL = """
+EXISTS (
+    SELECT 1 FROM articles _pending_article
+    JOIN subscriptions _pending_sub
+      ON _pending_sub.id = _pending_article.subscription_id
+    WHERE l.kind = 'filter' AND _pending_article.ai_filter_batch_state = 1
+      AND (
+          (l.subscription_id IS NOT NULL AND _pending_sub.id = l.subscription_id)
+          OR (l.subscription_id IS NULL AND l.group_id IS NOT NULL
+              AND _pending_sub.source_group_id = l.group_id)
+          OR (l.subscription_id IS NULL AND l.group_id IS NULL)
+      )
+)
+"""
+
+
+def _ai_log_has_pending_articles(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    if row["kind"] != "filter":
+        return False
+    prompt = row["prompt"] or ""
+    current = None
+    try:
+        marker = re.search(r"(?:^|\n)当前文章：", prompt)
+        if marker:
+            current = json.JSONDecoder().raw_decode(prompt[marker.end():])[0]
+        else:
+            state = json.loads(prompt)
+            if isinstance(state, dict):
+                current = state.get("当前文章（按序号排列，序号越小越早）")
+    except (TypeError, ValueError):
+        pass
+    if isinstance(current, list) and current:
+        ids = [item.get("id") for item in current if isinstance(item, dict)]
+        if len(ids) == len(current) and all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                if conn.execute(
+                    "SELECT 1 FROM articles WHERE ai_filter_batch_state = 1 "
+                    f"AND id IN ({placeholders}) LIMIT 1",
+                    chunk,
+                ).fetchone():
+                    return True
+            return False
+
+    # Older or truncated logs cannot be associated with individual articles.
+    # Keep those hidden while their own subscription has pending work.
+    clauses, params = [], []
+    if row["subscription_id"] is not None:
+        clauses.append("s.id = ?")
+        params.append(row["subscription_id"])
+    elif row["group_id"] is not None:
+        clauses.append("s.source_group_id = ?")
+        params.append(row["group_id"])
+    if not clauses:
+        return conn.execute(
+            "SELECT 1 FROM articles WHERE ai_filter_batch_state = 1 LIMIT 1"
+        ).fetchone() is not None
+    return conn.execute(
+        "SELECT 1 FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
+        "WHERE a.ai_filter_batch_state = 1 AND (" + " OR ".join(clauses) + ") LIMIT 1",
+        params,
+    ).fetchone() is not None
+
 @router.get("/board/ai-logs")
 def board_ai_logs(
     kind: str = "",
@@ -2188,8 +1931,9 @@ def board_ai_logs(
     q = (q or "").strip()
     if q:
         where.append(
-            "(l.model LIKE ? OR l.provider LIKE ? OR l.error LIKE ? "
-            "OR l.output LIKE ? OR l.system_prompt LIKE ?)"
+            "(l.model LIKE ? OR l.provider LIKE ? "
+            "OR (NOT " + _AI_LOG_HAS_PENDING_SQL + " "
+            "AND (l.error LIKE ? OR l.output LIKE ? OR l.system_prompt LIKE ?)))"
         )
         params.extend(["%" + q + "%"] * 5)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
@@ -2204,6 +1948,7 @@ def board_ai_logs(
             SELECT l.id, l.created_at, l.kind, l.provider, l.model, l.status,
                    l.error, l.duration_ms, l.group_id, l.subscription_id,
                    l.batch_index, l.article_count, l.duplicate_count, l.truncated,
+                   l.prompt,
                    g.name AS group_name, s.name AS subscription_name
             FROM ai_request_log l
             LEFT JOIN groups g ON g.id = l.group_id
@@ -2213,9 +1958,16 @@ def board_ai_logs(
             + " ORDER BY l.id DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
         ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            if _ai_log_has_pending_articles(conn, row) and item["error"]:
+                item["error"] = "过滤未完成，待审核文章保持隐藏"
+            item.pop("prompt", None)
+            items.append(item)
         return {
             "available": True,
-            "items": [dict(r) for r in rows],
+            "items": items,
             "total": total,
         }
     except sqlite3.Error as exc:
@@ -2243,6 +1995,12 @@ def board_ai_log_detail(log_id: int):
         if row is None:
             raise HTTPException(status_code=404, detail="ai log not found")
         item = dict(row)
+        if _ai_log_has_pending_articles(conn, row):
+            item["prompt"] = ""
+            item["output"] = ""
+            item["system_prompt"] = ""
+            if item["error"]:
+                item["error"] = "过滤未完成，待审核文章保持隐藏"
         item["available"] = True
         return item
     finally:
@@ -2374,7 +2132,7 @@ def _reader_counts(conn: sqlite3.Connection, sub_id: int):
         "SELECT COUNT(*) FROM articles a "
         "LEFT JOIN board_state bs ON bs.article_id = a.id "
         "WHERE a.subscription_id = ? AND bs.read_at IS NULL "
-        "AND a.duplicate_of IS NULL "
+        "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
         "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
         "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)",
         (sub_id,),
@@ -2444,7 +2202,7 @@ def list_subscriptions(include_hidden: bool = False):
     if conn is None:
         return {"available": False, "subscriptions": []}
     try:
-        visible_clause = "" if include_hidden else " WHERE s.visible_in_panel = 1"
+        visible_clause = "" if include_hidden else " WHERE visible_in_panel = 1"
         unread_by_sub = {
             r[0]: r[1]
             for r in conn.execute(
@@ -2452,7 +2210,7 @@ def list_subscriptions(include_hidden: bool = False):
                 "JOIN subscriptions s ON s.id = a.subscription_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE bs.read_at IS NULL "
-                "AND a.duplicate_of IS NULL "
+                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
                 "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
                 "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
                 + (" AND s.visible_in_panel = 1" if not include_hidden else "")
@@ -2472,9 +2230,9 @@ def list_subscriptions(include_hidden: bool = False):
                 subscribers_by_sub.get(r["id"], 0),
             )
             for r in conn.execute(
-                "SELECT " + _SUB_SELECT + " FROM subscriptions s"
+                "SELECT " + _SUB_SELECT + " FROM subscriptions"
                 + visible_clause
-                + " ORDER BY s.id"
+                + " ORDER BY id"
             )
         ]
         return {"available": True, "subscriptions": subs}
@@ -2576,6 +2334,7 @@ def list_articles(
     offset = max(0, int(offset))
     clauses, params = [], []
     # 跨订阅重复的文章不在任何列表里显示。
+    clauses.append("a.ai_filter_batch_state != 1")
     clauses.append("a.duplicate_of IS NULL")
     if subscription_id is not None:
         clauses.append("a.subscription_id = ?")
@@ -2605,7 +2364,7 @@ def list_articles(
             + " ORDER BY a.fetched_at DESC, a.id DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
         ).fetchall()
-        items = [_row_to_item(r, _parse_image_urls(r["image_urls"])) for r in rows]
+        items = [_row_to_item(r, media.parse_image_urls(r["image_urls"])) for r in rows]
         return {"available": True, "items": items, "total": total}
     except sqlite3.Error as exc:
         return {"available": False, "error": str(exc), "items": [], "total": 0}
@@ -2615,30 +2374,7 @@ def list_articles(
 
 @router.post("/articles/{article_id}/mark-read")
 def mark_article_read(article_id: int):
-    """阅读器接口：与 /board/items/{id}/read 共用写入，额外回传 read_at。"""
-    conn = _connect()
-    if conn is None:
-        return {"ok": False, "available": False}
-    try:
-        if conn.execute(
-            "SELECT 1 FROM articles WHERE id = ?", (article_id,)
-        ).fetchone() is None:
-            raise HTTPException(status_code=404, detail="article not found")
-    finally:
-        conn.close()
-    board_mark_read(article_id)
-    conn = _connect()
-    try:
-        row = conn.execute(
-            "SELECT read_at FROM board_state WHERE article_id = ?", (article_id,)
-        ).fetchone()
-        return {
-            "ok": True,
-            "article_id": article_id,
-            "read_at": row["read_at"] if row else None,
-        }
-    finally:
-        conn.close()
+    return board_mark_read(article_id)
 
 
 @router.post("/articles/{article_id}/star")
@@ -2664,10 +2400,7 @@ def star_article(article_id: int, payload: Optional[dict] = Body(default=None)):
     if conn is None:
         return {"ok": False, "available": False}
     try:
-        if conn.execute(
-            "SELECT 1 FROM articles WHERE id = ?", (article_id,)
-        ).fetchone() is None:
-            raise HTTPException(status_code=404, detail="article not found")
+        _require_article(conn, article_id)
         row = conn.execute(
             "SELECT starred FROM board_state WHERE article_id = ?", (article_id,)
         ).fetchone()
@@ -2689,114 +2422,7 @@ def star_article(article_id: int, payload: Optional[dict] = Body(default=None)):
 
 # ---------------------------------------------------------------------------
 # 阅读增强：批量已读 / 完整正文 / 翻译 / 注解 / 订阅翻译与可见性
-#
-# 翻译通过 Hermes 宿主提供的 agent.plugin_llm.PluginLlm（ctx.llm 同款 facade）
-# 调用用户当前模型；dashboard 进程没有插件 ctx，所以这里按插件名直接构造，
-# 失败时返回 503，绝不影响其它阅读接口。翻译结果写入 article_translations，
-# 同一（文章, 语言）只调用一次 LLM。
 # ---------------------------------------------------------------------------
-
-_TRANSLATE_MAX_INPUT_CHARS = 12000
-_TRANSLATE_MAX_TOKENS = 4096
-_LLM_CLIENT = None
-_LLM_CLIENT_RESOLVED = False
-
-
-def set_llm_client(client) -> None:
-    """注入 LLM 客户端（测试/宿主定制用）。
-
-    生产环境不调用它：首次翻译时按 ``agent.plugin_llm.PluginLlm`` 懒加载。
-    """
-    global _LLM_CLIENT, _LLM_CLIENT_RESOLVED
-    _LLM_CLIENT = client
-    _LLM_CLIENT_RESOLVED = True
-
-
-def _get_llm_client():
-    global _LLM_CLIENT, _LLM_CLIENT_RESOLVED
-    if not _LLM_CLIENT_RESOLVED:
-        _LLM_CLIENT_RESOLVED = True
-        try:
-            from agent.plugin_llm import PluginLlm
-
-            _LLM_CLIENT = PluginLlm(plugin_id="airss")
-        except Exception:
-            _LLM_CLIENT = None
-    return _LLM_CLIENT
-
-
-def _llm_result_text(result) -> str:
-    if isinstance(result, str):
-        return result
-    text = getattr(result, "text", None)
-    if text is None:
-        text = str(result)
-    return str(text)
-
-
-def _call_llm_sync(
-    messages: list, max_tokens: int = _TRANSLATE_MAX_TOKENS, model: Optional[str] = None
-) -> str:
-    """调用宿主 LLM。model 非空时只覆盖模型名，provider 与鉴权仍由宿主决定。
-
-    模型覆盖需要 Hermes 侧开启 plugins.entries.airss.llm.allow_model_override，
-    否则 PluginLlm 会拒绝并把错误抛给调用方（转成 502 提示）。
-    """
-    client = _get_llm_client()
-    if client is None:
-        raise HTTPException(
-            status_code=503,
-            detail="翻译不可用：Hermes 未提供 agent.plugin_llm（请在 dashboard 进程中使用）",
-        )
-    kwargs = {"max_tokens": max_tokens, "timeout": 120.0}
-    if model:
-        kwargs["model"] = model
-    try:
-        if hasattr(client, "complete"):
-            result = client.complete(messages, **kwargs)
-        elif callable(client):
-            result = client(messages=messages, **kwargs)
-        else:
-            raise TypeError("LLM client has no complete() method")
-    except HTTPException:
-        raise
-    except Exception as exc:  # 网络/鉴权/配额错误统一转成可读的 502
-        raise HTTPException(status_code=502, detail=f"翻译调用失败：{exc}")
-    return _llm_result_text(result)
-
-
-def _parse_translation_payload(raw: str):
-    """把模型输出解析成 (title, content)；兼容 ```json 围栏与纯文本回退。"""
-    text = (raw or "").strip()
-    fenced = re.match(r"^\s*```[a-zA-Z]*\s*\n?(.*?)\n?```\s*$", text, re.S)
-    if fenced:
-        text = fenced.group(1).strip()
-    data = None
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        data = None
-    if isinstance(data, dict):
-        title = data.get("title") or data.get("translated_title") or ""
-        content = data.get("content") or data.get("translated_content") or ""
-        return str(title).strip(), str(content)
-    # 模型只返回译文正文（没有 JSON）时，标题沿用原文。
-    return "", text
-
-
-def _translation_html(raw) -> str:
-    """翻译正文按 HTML 清洗；纯文本则按空行拆段，避免整段挤成一行。"""
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    if re.search(r"<[a-zA-Z][^>]*>", text):
-        return sanitize_html(text)
-    escaped = _html_escape(text, quote=False)
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", escaped) if p.strip()]
-    return "".join(
-        "<p>" + p.replace("\n", "<br/>") + "</p>" for p in paragraphs
-    )
-
 
 def _clean_target_language(value) -> str:
     if value is None:
@@ -2812,16 +2438,6 @@ def _clean_target_language(value) -> str:
             detail="target_language must be a BCP-47 style tag, e.g. zh-CN",
         )
     return value
-
-
-def _require_article(conn: sqlite3.Connection, article_id: int) -> sqlite3.Row:
-    row = conn.execute(
-        "SELECT id, title, content, subscription_id FROM articles WHERE id = ?",
-        (article_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="article not found")
-    return row
 
 
 @router.post("/articles/batch-mark-read")
@@ -2860,7 +2476,10 @@ def batch_mark_read(payload: dict = Body(...)):
         existing = [
             r[0]
             for r in conn.execute(
-                "SELECT id FROM articles WHERE id IN (" + placeholders + ")", cleaned
+                "SELECT id FROM articles WHERE ai_filter_batch_state != 1 AND id IN ("
+                + placeholders
+                + ")",
+                cleaned,
             )
         ]
         if not existing:
@@ -2880,7 +2499,7 @@ def batch_mark_read(payload: dict = Body(...)):
             cur = conn.execute(
                 "UPDATE board_state SET read_at = NULL "
                 "WHERE read_at IS NOT NULL AND article_id IN ("
-                + placeholders
+                + ",".join("?" for _ in existing)
                 + ")",
                 existing,
             )
@@ -2898,8 +2517,8 @@ def get_full_content(article_id: int):
     if conn is None:
         raise HTTPException(status_code=503, detail="airss 数据库不存在")
     try:
-        row = _require_article(conn, article_id)
-        content = sanitize_html(row["content"])
+        row = _require_article(conn, article_id, content=True)
+        content = media.sanitize_html(row["content"])
         return {
             "id": article_id,
             "content": content,
@@ -2920,7 +2539,7 @@ def translate_article(article_id: int, payload: Optional[dict] = Body(default=No
     if conn is None:
         raise HTTPException(status_code=503, detail="airss 数据库不存在")
     try:
-        row = _require_article(conn, article_id)
+        _require_article(conn, article_id)
         if not force:
             cached = conn.execute(
                 "SELECT translated_title, translated_content FROM article_translations "
@@ -2935,75 +2554,18 @@ def translate_article(article_id: int, payload: Optional[dict] = Body(default=No
                     "translated_content": cached["translated_content"] or "",
                     "cached": True,
                 }
-        title = row["title"] or ""
-        content = row["content"] or ""
-        # 翻译是面板全局设置：模型留空则用宿主默认模型（provider/鉴权不动）。
-        model = (_get_board_config(conn, _TRANSLATE_SETTINGS_KEYS["model"]) or "").strip()
     finally:
         conn.close()
 
-    source = str(content)[:_TRANSLATE_MAX_INPUT_CHARS]
-    user_prompt = (
-        f"请将以下 RSS 文章翻译成 {target_language}，保持 HTML 标记不变"
-        "（原有标签、链接与段落结构不要新增或删除）。\n"
-        '只返回一个 JSON 对象，格式为 {"title": "翻译后的标题", '
-        '"content": "翻译后的正文"}，不要输出解释或 Markdown 围栏。\n\n'
-        f"标题：{title}\n\n"
-        f"正文：\n{source}"
+    job_id = _job_queue().submit(
+        "translate",
+        {
+            "article_id": article_id,
+            "target_language": target_language,
+            "force": force,
+        },
     )
-    raw = _call_llm_sync(
-        [
-            {
-                "role": "system",
-                "content": (
-                    f"请将以下RSS文章翻译成{target_language}，保持HTML标记不变。"
-                    "只输出指定 JSON。"
-                ),
-            },
-            {"role": "user", "content": user_prompt},
-        ],
-        model=model or None,
-    )
-    translated_title, translated_content = _parse_translation_payload(raw)
-    if not translated_content.strip():
-        raise HTTPException(status_code=502, detail="翻译结果为空")
-    translated_content = _translation_html(translated_content)
-    translated_title = (translated_title or "").strip()
-
-    conn = _connect()
-    if conn is None:
-        raise HTTPException(status_code=503, detail="airss 数据库不存在")
-    try:
-        conn.execute(
-            """
-            INSERT INTO article_translations
-                (article_id, target_language, translated_title,
-                 translated_content, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(article_id, target_language) DO UPDATE SET
-                translated_title = excluded.translated_title,
-                translated_content = excluded.translated_content,
-                created_at = excluded.created_at
-            """,
-            (
-                article_id,
-                target_language,
-                translated_title,
-                translated_content,
-                _now_iso(),
-            ),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    return {
-        "id": article_id,
-        "target_language": target_language,
-        "translated_title": translated_title,
-        "translated_content": translated_content,
-        "cached": False,
-    }
+    return {"pending": True, "job_id": job_id}
 
 
 @router.get("/articles/{article_id}/notes")
@@ -3240,7 +2802,8 @@ def add_subscriber(subscription_id: int, payload: dict = Body(...)):
         subscriber_id = cur.lastrowid
         backfilled = conn.execute(
             "INSERT OR IGNORE INTO article_sent (article_id, subscriber_id) "
-            "SELECT id, ? FROM articles WHERE subscription_id = ?",
+            "SELECT id, ? FROM articles WHERE subscription_id = ? "
+            "AND ai_filter_batch_state != 1",
             (subscriber_id, subscription_id),
         ).rowcount or 0
         conn.commit()

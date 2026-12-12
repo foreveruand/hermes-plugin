@@ -83,6 +83,56 @@
     return requestJSON("POST", path, body);
   }
 
+  function resolveJobResponse(response) {
+    if (!response || response.pending !== true) return Promise.resolve(response);
+    var jobId = response.job_id;
+    if (typeof jobId !== "number" || !isFinite(jobId) || Math.floor(jobId) !== jobId) {
+      return Promise.reject(new Error("后台任务响应缺少有效的 job_id"));
+    }
+
+    var timeoutMs = 5 * 60 * 1000;
+    var pollIntervalMs = 1000;
+    var startedAt = Date.now();
+    return new Promise(function (resolve, reject) {
+      function poll() {
+        if (Date.now() - startedAt >= timeoutMs) {
+          reject(new Error("任务 " + jobId + " 等待超时，稍后可重新查看结果"));
+          return;
+        }
+        fetchJSON(API + "/board/jobs/" + jobId)
+          .then(function (job) {
+            if (!job || typeof job !== "object") {
+              reject(new Error("后台任务状态响应无效"));
+              return;
+            }
+            if (job.state === "done") {
+              resolve(job.result);
+              return;
+            }
+            if (job.state === "error" || job.state === "interrupted") {
+              reject(new Error(job.error || (job.state === "error" ? "后台任务失败" : "后台任务已中断")));
+              return;
+            }
+            if (job.state !== "pending" && job.state !== "running") {
+              reject(new Error("未知后台任务状态：" + String(job.state || "(空)")));
+              return;
+            }
+            if (job.worker_active === false) {
+              reject(new Error("当前 profile 的 gateway 执行者不在线，任务 " + jobId + " 已保留"));
+              return;
+            }
+            setTimeout(poll, pollIntervalMs);
+          })
+          .catch(reject);
+      }
+      poll();
+    });
+  }
+
+  function postJSONWithJobPolling(path, body) {
+    return postJSON(path, body).then(resolveJobResponse);
+  }
+
   function fmtTime(item) {
     var t = item.published_at || item.fetched_at || "";
     return String(t).replace("T", " ").slice(0, 16);
@@ -124,6 +174,7 @@
       cookies: "", black_keyword: "", content_to_remove: "",
       max_image_number: 0, ai_summary_enabled: false,
       ai_filter_enabled: false, ai_filter_prompt: "", ai_filter_ref_count: 0,
+      ai_filter_batch_enabled: false,
       enable_proxy: false, stop: false, visible_in_panel: true,
     };
   }
@@ -142,6 +193,7 @@
       ai_filter_enabled: !!sub.ai_filter_enabled,
       ai_filter_prompt: sub.ai_filter_prompt || "",
       ai_filter_ref_count: sub.ai_filter_ref_count || 0,
+      ai_filter_batch_enabled: !!sub.ai_filter_batch_enabled,
       enable_proxy: !!sub.enable_proxy,
       stop: !!sub.stop,
       visible_in_panel: sub.visible_in_panel !== false,
@@ -1226,10 +1278,11 @@
       var language = target || lang;
       setBusy(true);
       setTrErr("");
-      postJSON(API + "/articles/" + current.id + "/translate", {
+      postJSONWithJobPolling(API + "/articles/" + current.id + "/translate", {
         target_language: language,
       })
         .then(function (d) {
+          d = d || {};
           applyTranslation({
             target_language: d.target_language || language,
             translated_title: d.translated_title || "",
@@ -2189,15 +2242,16 @@
         }
         box.coverTried[id] = true;
         box.coverBusy += 1;
-        postJSON(API + "/board/items/" + id + "/cover", {})
+        postJSONWithJobPolling(API + "/board/items/" + id + "/cover", {})
           .then(function (d) {
-            if (!d) return;
             var patch = { cover_pending: false };
-            if (d.image_url) patch.image = d.image_url;
-            if (d.video_embed) patch.video_embed = d.video_embed;
+            if (d && d.image_url) patch.image = d.image_url;
+            if (d && d.video_embed) patch.video_embed = d.video_embed;
             patchItem(id, patch);
           })
-          .catch(function () {})
+          .catch(function (e) {
+            configMessage("获取封面失败：" + (e && e.message ? e.message : e));
+          })
           .then(function () { box.coverBusy -= 1; });
       }
 
@@ -2386,60 +2440,24 @@
     /* ---- 订阅源页：手动更新（面板写请求，gateway 的 scheduler 真正抓取） ---- */
     var fetchState = useState({ busy: false, msg: "" });
     var fetchInfo = fetchState[0], setFetchInfo = fetchState[1];
-    var lifeBox = useState(function () { return { alive: true }; })[0];
-    useEffect(function () {
-      lifeBox.alive = true;
-      return function () { lifeBox.alive = false; };
-    }, []);
 
     function onFetchAll() {
       if (fetchInfo.busy) return;
       setFetchInfo({ busy: true, msg: "已提交，等待 gateway 抓取…" });
-      postJSON(API + "/board/fetch-now")
+      postJSONWithJobPolling(API + "/board/fetch-now")
         .then(function (d) {
-          if (!d || !d.ok) {
+          if (!d || d.ok === false) {
             throw new Error((d && (d.error || d.detail)) || "提交失败");
           }
-          var requestedAt = d.requested_at || "";
-          var tries = 0;
-          function poll() {
-            if (!lifeBox.alive) return;
-            if (tries++ >= 20) {
-              setFetchInfo({ busy: false, msg: "已提交，gateway 会在下一轮抓取" });
-              return;
-            }
-            setTimeout(function () {
-              if (!lifeBox.alive) return;
-              fetchJSON(API + "/board/fetch-status")
-                .then(function (s) {
-                  if (!lifeBox.alive) return;
-                  var mine = s && (!requestedAt || s.requested_at === requestedAt);
-                  if (mine && s.state === "done") {
-                    okMessage("抓取完成：新增 " + (s.new_articles || 0) + " 篇" +
-                      (s.failed ? "，失败 " + s.failed + " 个" : ""));
-                    setFetchInfo({ busy: false, msg: "" });
-                    refreshConfig();
-                    return;
-                  }
-                  if (mine && s.state === "error") {
-                    configMessage("抓取失败：" + (s.error || "未知错误"));
-                    setFetchInfo({ busy: false, msg: "" });
-                    return;
-                  }
-                  if (s && s.state === "running") {
-                    setFetchInfo({ busy: true, msg: "正在抓取全部订阅源…" });
-                  }
-                  poll();
-                })
-                .catch(function () { poll(); });
-            }, 3000);
-          }
-          poll();
+          var msg = "抓取完成：新增 " + (d.total_new_articles || 0) + " 篇";
+          if (d.failed) configMessage(msg + "，失败 " + d.failed + " 个订阅源");
+          else okMessage(msg);
+          refreshConfig();
         })
         .catch(function (e) {
-          configMessage("提交抓取失败：" + (e && e.message ? e.message : e));
-          setFetchInfo({ busy: false, msg: "" });
-        });
+          configMessage("抓取未完成：" + (e && e.message ? e.message : e));
+        })
+        .finally(function () { setFetchInfo({ busy: false, msg: "" }); });
     }
 
     /* 展板可能滚在某个祖先容器里，也可能滚在窗口上：两层都归零。 */
@@ -2699,6 +2717,7 @@
         ai_filter_enabled: !!d.ai_filter_enabled,
         ai_filter_prompt: String(d.ai_filter_prompt || ""),
         ai_filter_ref_count: parseInt(d.ai_filter_ref_count, 10) || 0,
+        ai_filter_batch_enabled: !!d.ai_filter_batch_enabled,
         enable_proxy: !!d.enable_proxy,
         stop: !!d.stop,
         visible_in_panel: d.visible_in_panel !== false,
@@ -3392,6 +3411,18 @@
       return options;
     }
 
+    function batchProgress(sub) {
+      if (!sub) return null;
+      var active = sub.ai_filter_enabled && sub.ai_filter_batch_enabled;
+      if (!active && !sub.ai_filter_batch_pending_count) return null;
+      var text = "待审核 " + sub.ai_filter_batch_pending_count + " 篇";
+      if (active && sub.ai_filter_batch_size > 0) {
+        text += " · 可送审 " + sub.ai_filter_batch_ready_count + " / " + sub.ai_filter_batch_size;
+      }
+      if (sub.ai_filter_batch_pending_reason) text += " · " + sub.ai_filter_batch_pending_reason;
+      return el("div", { style: S.note }, text);
+    }
+
     function renderSubEditor(sub, d, isNew) {
       // 新增表单写 newDraft，编辑表单写 draft；两者共用这套输入控件。
       var setField = isNew ? setNewDraftField : setDraftField;
@@ -3492,6 +3523,21 @@
               check("为本订阅源启用 AI 过滤", d.ai_filter_enabled, function (e) {
                 setField("ai_filter_enabled", e.target.checked);
               }),
+              check("凑满批次后审核", d.ai_filter_batch_enabled, function (e) {
+                if (e.target.checked && !d.ai_filter_enabled) {
+                  configMessage("请先为本订阅源启用 AI 过滤");
+                  return;
+                }
+                if (e.target.checked && settings && settings.ai_filter && !settings.ai_filter.batch_size) {
+                  configMessage("请先在「设置」中将 AI 过滤每批文章数设为正数");
+                  return;
+                }
+                setField("ai_filter_batch_enabled", e.target.checked);
+              }),
+              el("div", { style: S.note },
+                "批次大小使用「设置」页的全局 AI 过滤每批文章数，必须为正数（0=不限时无法触发批次审核）。" +
+                "待审核文章会隐藏且不会推送；关闭此模式或关闭 AI 过滤时，会触发审核剩余文章。"),
+              batchProgress(sub),
               el("div", { style: S.formGrid },
                 field("参考文章数量（0 = 用全局默认）", el("input", {
                   style: S.input, type: "number", min: 0, max: 1000,
@@ -3603,6 +3649,7 @@
           el("div", { style: S.note },
             "每 " + fmtInterval(s.interval) + " · 上次抓取 " +
             (fmtDateValue(s.last_fetch) || "还没抓过")),
+          batchProgress(s),
           el("div", { style: { fontSize: 11, opacity: 0.5, wordBreak: "break-all" } }, s.url)
         ),
         el("div", { style: S.subActions },

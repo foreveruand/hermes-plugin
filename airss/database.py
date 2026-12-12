@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -20,6 +21,10 @@ from .models import (
     RSSSubscription,
     Subscriber,
 )
+from .schema import (
+    ARTICLE_COLUMNS, BOARD_SCHEMA, DRAIN_SCHEMA, MIGRATIONS, SUBSCRIPTION_COLUMNS,
+    batch_size, reviewable_title,
+)
 
 logger = logging.getLogger("airss")
 
@@ -30,216 +35,75 @@ class Database:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conns: dict[int, aiosqlite.Connection] = {}
+        self._conns: dict[asyncio.AbstractEventLoop, aiosqlite.Connection] = {}
+        self._locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         self._initialized = False
 
     async def _get_conn(self) -> aiosqlite.Connection:
-        import asyncio
         loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        conn = self._conns.get(loop_id)
+        conn = self._conns.get(loop)
         if conn is None:
+            # Some hosts use a fresh event loop for each tool invocation.
+            for previous in list(self._conns):
+                if previous.is_closed():
+                    stale = self._conns.pop(previous, None)
+                    self._locks.pop(previous, None)
+                    if stale is not None:
+                        await stale.close()
             conn = await aiosqlite.connect(self.db_path, timeout=60.0, isolation_level=None)
             conn.row_factory = aiosqlite.Row
-            await conn.execute("PRAGMA journal_mode=WAL;")
-            await conn.execute("PRAGMA busy_timeout=60000;")
-            self._conns[loop_id] = conn
+            try:
+                await conn.create_function("reviewable_title", 1, reviewable_title)
+                # A simultaneous WAL conversion can return SQLITE_BUSY immediately,
+                # even with a busy timeout. Once the first opener finishes, retry.
+                for attempt in range(5):
+                    try:
+                        await conn.execute_fetchall("PRAGMA journal_mode=WAL")
+                        break
+                    except aiosqlite.OperationalError as exc:
+                        if "locked" not in str(exc) or attempt == 4:
+                            raise
+                        await asyncio.sleep(0.05 * (attempt + 1))
+            except BaseException:
+                await conn.close()
+                raise
+            self._conns[loop] = conn
         return conn
 
     async def init_db(self) -> None:
         """Initialize database tables and schema."""
+        async with self._acquire():
+            pass
+
+    async def _initialize(self, conn: aiosqlite.Connection) -> None:
         if self._initialized:
             return
-        conn = await self._get_conn()
-        # Board-owned tables (展板专用)：board_state 存已读/收藏/反馈，
-        # board_config 存展板面板设置（如全局总结提示词）。两个进程
-        # （airss 本体与 dashboard 展板）都会懒建，互不依赖对方先跑。
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS board_state (
-                article_id INTEGER PRIMARY KEY,
-                read_at TEXT,
-                feedback INTEGER NOT NULL DEFAULT 0,
-                starred INTEGER NOT NULL DEFAULT 0
-            )
-            """
-        )
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS board_config (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-            """
-        )
-        # 阅读器扩展表：文章注解、订阅翻译配置、翻译缓存。
-        # 与 board_state 一样由 airss 与 dashboard 两个进程懒建。
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS article_notes (
-                id INTEGER PRIMARY KEY,
-                article_id INTEGER NOT NULL,
-                note_text TEXT,
-                created_at TEXT,
-                UNIQUE(article_id)
-            )
-            """
-        )
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS translate_config (
-                subscription_id INTEGER PRIMARY KEY,
-                target_language TEXT,
-                auto_translate BOOLEAN DEFAULT 0,
-                created_at TEXT
-            )
-            """
-        )
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS article_translations (
-                id INTEGER PRIMARY KEY,
-                article_id INTEGER NOT NULL,
-                target_language TEXT NOT NULL,
-                translated_title TEXT,
-                translated_content TEXT,
-                created_at TEXT,
-                UNIQUE(article_id, target_language)
-            )
-            """
-        )
-        # article_covers：面板解析出的封面/嵌入播放器缓存；清理文章时也要一起删。
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS article_covers (
-                article_id INTEGER PRIMARY KEY,
-                image_url TEXT,
-                status TEXT,
-                embed_url TEXT,
-                fetched_at TEXT
-            )
-            """
-        )
-        # ai_request_log：AI 总结 / 过滤的请求与响应，供面板「AI 日志」查看。
-        # 由 airss 本体写入，面板只读；不记录 API Key 与请求头。
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ai_request_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                provider TEXT DEFAULT '',
-                model TEXT DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'ok',
-                error TEXT DEFAULT '',
-                duration_ms INTEGER DEFAULT 0,
-                group_id INTEGER,
-                subscription_id INTEGER,
-                batch_index INTEGER,
-                article_count INTEGER DEFAULT 0,
-                duplicate_count INTEGER DEFAULT 0,
-                system_prompt TEXT DEFAULT '',
-                prompt TEXT DEFAULT '',
-                output TEXT DEFAULT '',
-                truncated INTEGER NOT NULL DEFAULT 0
-            )
-            """
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ai_request_log_created "
-            "ON ai_request_log(created_at DESC)"
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ai_request_log_kind ON ai_request_log(kind)"
-        )
-        await conn.commit()
-        cursor = await conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='subscriptions'")
-        if await cursor.fetchone():
-            # 老库迁移：board_state 早期版本没有 starred 列
-            cursor = await conn.execute(
-                "SELECT name FROM pragma_table_info('board_state') WHERE name = 'starred'"
-            )
-            if not await cursor.fetchone():
-                await conn.execute(
-                    "ALTER TABLE board_state ADD COLUMN starred INTEGER NOT NULL DEFAULT 0"
-                )
-                await conn.commit()
-            # 老库迁移：subscriptions 早期版本没有 visible_in_panel 列。
-            # 只控制面板展示，默认 1 保持现有订阅可见；Gateway 推送不受影响。
-            cursor = await conn.execute(
-                "SELECT name FROM pragma_table_info('subscriptions') "
-                "WHERE name = 'visible_in_panel'"
-            )
-            if not await cursor.fetchone():
-                await conn.execute(
-                    "ALTER TABLE subscriptions "
-                    "ADD COLUMN visible_in_panel INTEGER NOT NULL DEFAULT 1"
-                )
-                await conn.commit()
-            # 老库迁移：订阅源级 AI 过滤配置（原为订阅者个人配置）。
-            for col, col_def in [
-                ("ai_filter_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                ("ai_filter_prompt", "TEXT DEFAULT NULL"),
-                ("ai_filter_ref_count", "INTEGER NOT NULL DEFAULT 0"),
-            ]:
-                cursor = await conn.execute(
-                    "SELECT name FROM pragma_table_info('subscriptions') WHERE name = ?",
-                    (col,),
-                )
-                if not await cursor.fetchone():
-                    await conn.execute(
-                        f"ALTER TABLE subscriptions ADD COLUMN {col} {col_def}"
-                    )
-                    await conn.commit()
-            await self._ensure_article_dedupe_schema(conn)
-            self._initialized = True
-            return
+        await conn.executescript(BOARD_SCHEMA)
+        # A dashboard or interrupted initialization may have created only some tables.
+        sub_columns = ", ".join(f"{k} {v}" for k, v in SUBSCRIPTION_COLUMNS.items())
+        article_columns = ", ".join(f"{k} {v}" for k, v in ARTICLE_COLUMNS.items())
         await conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS subscriptions (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            f"""
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 url TEXT NOT NULL UNIQUE,
-                interval INTEGER DEFAULT 5,
-                source_group_id INTEGER DEFAULT 1,
-                cookies TEXT DEFAULT NULL,
-                black_keyword TEXT DEFAULT NULL,
-                content_to_remove TEXT DEFAULT NULL,
-                max_image_number INTEGER DEFAULT 0,
-                ai_summary_enabled INTEGER DEFAULT 0,
-                ai_filter_enabled INTEGER NOT NULL DEFAULT 0,
-                ai_filter_prompt TEXT DEFAULT NULL,
-                ai_filter_ref_count INTEGER NOT NULL DEFAULT 0,
-                enable_proxy INTEGER DEFAULT 0,
-                stop INTEGER DEFAULT 0,
-                error_count INTEGER DEFAULT 0,
-                last_fetch TEXT DEFAULT NULL,
-                etag TEXT DEFAULT NULL,
-                last_modified TEXT DEFAULT NULL,
-                visible_in_panel INTEGER NOT NULL DEFAULT 1
+                {sub_columns}
             );
 
-            CREATE TABLE IF NOT EXISTS articles (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE IF NOT EXISTS articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subscription_id INTEGER NOT NULL,
                 title TEXT,
-                content TEXT,
                 link TEXT,
-                guid TEXT,
-                author TEXT DEFAULT '',
                 published_at TEXT,
                 fetched_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                is_sent INTEGER DEFAULT 0,
-                image_urls TEXT,
-                content_hash TEXT,
-                ai_filter_result INTEGER DEFAULT NULL,
-                ai_filter_checked_at TEXT DEFAULT NULL,
-                link_key TEXT,
-                title_key TEXT,
-                date_key TEXT,
-                duplicate_of INTEGER DEFAULT NULL,
+                {article_columns},
                 UNIQUE(subscription_id, content_hash)
             );
 
-            CREATE TABLE IF NOT EXISTS groups (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 schedules TEXT DEFAULT '[]',
                 persona_id TEXT DEFAULT NULL,
@@ -247,14 +111,16 @@ class Database:
                 summary_model TEXT DEFAULT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS subscribers (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE IF NOT EXISTS subscribers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subscription_id INTEGER NOT NULL,
                 umo TEXT NOT NULL,
-                personal_config TEXT DEFAULT '{}',
+                personal_config TEXT DEFAULT '{{}}',
                 UNIQUE(subscription_id, umo)
             );
 
-            CREATE TABLE IF NOT EXISTS article_sent (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE IF NOT EXISTS article_sent (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 article_id INTEGER NOT NULL,
                 subscriber_id INTEGER NOT NULL,
                 sent_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -262,71 +128,16 @@ class Database:
             );
 
             CREATE INDEX IF NOT EXISTS idx_articles_subscription ON articles(subscription_id);
-            CREATE INDEX IF NOT EXISTS idx_articles_sent ON articles(is_sent);
-            CREATE INDEX IF NOT EXISTS idx_articles_link_key ON articles(link_key);
-            CREATE INDEX IF NOT EXISTS idx_articles_title_key ON articles(title_key, date_key);
-            CREATE INDEX IF NOT EXISTS idx_articles_duplicate_of ON articles(duplicate_of);
             CREATE INDEX IF NOT EXISTS idx_subscribers_subscription ON subscribers(subscription_id);
             CREATE INDEX IF NOT EXISTS idx_article_sent_article ON article_sent(article_id);
             CREATE INDEX IF NOT EXISTS idx_article_sent_subscriber ON article_sent(subscriber_id);
             """
         )
-        await conn.commit()
-
-        # Run migrations on this conn
-        cursor = await conn.execute(
-            "SELECT name FROM pragma_table_info('groups') WHERE name = 'persona_prompt'"
-        )
-        if not await cursor.fetchone():
-            await conn.execute("ALTER TABLE groups ADD COLUMN persona_prompt TEXT DEFAULT NULL")
-            await conn.commit()
-
-        # 分组总结模型覆盖（只覆盖模型名，provider/鉴权仍走插件全局配置）
-        cursor = await conn.execute(
-            "SELECT name FROM pragma_table_info('groups') WHERE name = 'summary_model'"
-        )
-        if not await cursor.fetchone():
-            await conn.execute("ALTER TABLE groups ADD COLUMN summary_model TEXT DEFAULT NULL")
-            await conn.commit()
-
-        cursor = await conn.execute(
-            "SELECT name FROM pragma_table_info('articles') WHERE name = 'author'"
-        )
-        if not await cursor.fetchone():
-            await conn.execute("ALTER TABLE articles ADD COLUMN author TEXT DEFAULT ''")
-            await conn.commit()
-
-        cursor = await conn.execute(
-            "SELECT name FROM pragma_table_info('subscriptions') WHERE name = 'stop'"
-        )
-        if not await cursor.fetchone():
-            await conn.execute("ALTER TABLE subscriptions ADD COLUMN stop INTEGER DEFAULT 0")
-            await conn.commit()
-
-        cursor = await conn.execute(
-            "SELECT name FROM pragma_table_info('subscriptions') WHERE name = 'error_count'"
-        )
-        if not await cursor.fetchone():
-            await conn.execute("ALTER TABLE subscriptions ADD COLUMN error_count INTEGER DEFAULT 0")
-            await conn.commit()
-
-        for col, col_def in [
-            ("ai_filter_result", "INTEGER DEFAULT NULL"),
-            ("ai_filter_checked_at", "TEXT DEFAULT NULL"),
-        ]:
-            cursor = await conn.execute(
-                f"SELECT name FROM pragma_table_info('articles') WHERE name = '{col}'"
-            )
-            if not await cursor.fetchone():
-                await conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {col_def}")
-                await conn.commit()
-
-        cursor = await conn.execute("SELECT id FROM groups WHERE id = 1")
-        if not await cursor.fetchone():
-            await conn.execute(
-                "INSERT INTO groups (id, name, schedules, persona_id, persona_prompt) VALUES (1, '默认分组', '[]', NULL, NULL)"
-            )
-            await conn.commit()
+        for table, definitions in MIGRATIONS.items():
+            await self._ensure_columns(conn, table, definitions)
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_sent ON articles(is_sent)")
+        await conn.execute("INSERT OR IGNORE INTO groups (id, name) VALUES (1, '默认分组')")
+        await conn.executescript(DRAIN_SCHEMA)
 
         await self._ensure_article_dedupe_schema(conn)
         self._initialized = True
@@ -337,22 +148,6 @@ class Database:
 
         判重键只回填，不标记历史重复；duplicate_of 只由新的抓取链路写入。
         """
-        cursor = await conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'articles'"
-        )
-        if not await cursor.fetchone():
-            return
-
-        cursor = await conn.execute("PRAGMA table_info('articles')")
-        columns = {str(row[1]) for row in await cursor.fetchall()}
-        for col, col_def in (
-            ("link_key", "TEXT"),
-            ("title_key", "TEXT"),
-            ("date_key", "TEXT"),
-            ("duplicate_of", "INTEGER DEFAULT NULL"),
-        ):
-            if col not in columns:
-                await conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {col_def}")
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_articles_link_key ON articles(link_key)"
         )
@@ -362,49 +157,73 @@ class Database:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_articles_duplicate_of ON articles(duplicate_of)"
         )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_batch_pending "
+            "ON articles(subscription_id, ai_filter_batch_state, id)"
+        )
 
-        cursor = await conn.execute(
+        # Acquire the write lock before reading migration rows. Multiple gateway /
+        # dashboard processes may initialize the same database at the same time.
+        await conn.execute("BEGIN IMMEDIATE")
+        rows = await conn.execute_fetchall(
             "SELECT id, title, link, published_at, fetched_at FROM articles "
             "WHERE link_key IS NULL OR title_key IS NULL OR date_key IS NULL"
         )
-        rows = await cursor.fetchall()
         if rows:
-            updates = []
-            for row in rows:
-                link_key, title_key, date_key = article_keys(
-                    row[1], row[2], row[3], row[4]
-                )
-                updates.append((link_key, title_key, date_key, row[0]))
-            # 连接是 autocommit；显式开事务，避免一万多行逐条 fsync。
-            await conn.execute("BEGIN")
-            try:
-                await conn.executemany(
-                    "UPDATE articles SET link_key = ?, title_key = ?, date_key = ? WHERE id = ?",
-                    updates,
-                )
-                await conn.commit()
-            except Exception:
-                await conn.rollback()
-                raise
+            await conn.executemany(
+                "UPDATE articles SET link_key = ?, title_key = ?, date_key = ? WHERE id = ?",
+                [(*article_keys(title, link, published, fetched), aid)
+                 for aid, title, link, published, fetched in rows],
+            )
         await conn.commit()
+
+    @staticmethod
+    async def _ensure_columns(
+        conn: aiosqlite.Connection, table: str, definitions: dict
+    ) -> None:
+        """Add a column while tolerating another AIRSS process doing the same migration."""
+        cursor = await conn.execute(f"PRAGMA table_info('{table}')")
+        columns = {row[1] for row in await cursor.fetchall()}
+        for column, definition in definitions.items():
+            if column in columns:
+                continue
+            try:
+                await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            except aiosqlite.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+
+    async def close_current_loop(self) -> None:
+        """A stopped scheduler must not leave an aiosqlite thread behind."""
+        loop = asyncio.get_running_loop()
+        self._locks.pop(loop, None)
+        conn = self._conns.pop(loop, None)
+        if conn is not None:
+            await conn.close()
 
     async def close(self) -> None:
         """Close connection."""
-        for loop_id, conn in list(self._conns.items()):
+        for conn in list(self._conns.values()):
             try:
                 await conn.close()
             except Exception:
                 pass
         self._conns.clear()
+        self._locks.clear()
         self._initialized = False
 
     @asynccontextmanager
     async def _acquire(self):
-        """Yield active connection."""
-        conn = await self._get_conn()
-        if not self._initialized:
-            await self.init_db()
-        yield conn
+        """Serialize whole operations, not just individual statements on a shared connection."""
+        loop = asyncio.get_running_loop()
+        async with self._locks.setdefault(loop, asyncio.Lock()):
+            conn = await self._get_conn()
+            try:
+                await self._initialize(conn)
+                yield conn
+            except BaseException:
+                await conn.rollback()
+                raise
 
     @staticmethod
     def _hash_content(guid: str, link: str) -> str:
@@ -422,35 +241,44 @@ class Database:
 
     # ==================== Subscription Operations ====================
 
+    async def _validate_batch_config(self, conn: aiosqlite.Connection) -> None:
+        cursor = await conn.execute(
+            "SELECT value FROM board_config WHERE key = 'ai_filter_batch_size'"
+        )
+        row = await cursor.fetchone()
+        if row and batch_size(row[0]) > 0:
+            return
+        active = await conn.execute(
+            "SELECT 1 FROM subscriptions WHERE ai_filter_enabled AND ai_filter_batch_enabled LIMIT 1"
+        )
+        if await active.fetchone():
+            raise ValueError(
+                "ai_filter_batch_enabled requires a positive global ai_filter_batch_size"
+            )
+
     async def add_subscription(self, sub: RSSSubscription) -> int:
         async with self._acquire() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cursor = await conn.execute(
                 """
                 INSERT INTO subscriptions (
                     name, url, interval, source_group_id, cookies, black_keyword,
                     content_to_remove, max_image_number, ai_summary_enabled,
                     ai_filter_enabled, ai_filter_prompt, ai_filter_ref_count,
-                    enable_proxy, stop
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_filter_batch_enabled, enable_proxy, stop
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    sub.name,
-                    sub.url,
-                    sub.interval,
-                    sub.source_group_id,
-                    sub.cookies,
-                    sub.black_keyword,
-                    sub.content_to_remove,
-                    sub.max_image_number,
-                    1 if sub.ai_summary_enabled else 0,
-                    1 if sub.ai_filter_enabled else 0,
+                    sub.name, sub.url, sub.interval, sub.source_group_id,
+                    sub.cookies, sub.black_keyword, sub.content_to_remove,
+                    sub.max_image_number, sub.ai_summary_enabled, sub.ai_filter_enabled,
                     (sub.ai_filter_prompt or "").strip() or None,
                     max(0, int(sub.ai_filter_ref_count or 0)),
-                    1 if sub.enable_proxy else 0,
-                    1 if sub.stop else 0,
+                    sub.ai_filter_batch_enabled, sub.enable_proxy, sub.stop,
                 ),
             )
+            if sub.ai_filter_enabled and sub.ai_filter_batch_enabled:
+                await self._validate_batch_config(conn)
             await conn.commit()
             return cursor.lastrowid or 0
 
@@ -466,20 +294,15 @@ class Database:
             content_to_remove=row["content_to_remove"],
             max_image_number=row["max_image_number"] or 0,
             ai_summary_enabled=bool(row["ai_summary_enabled"]),
-            ai_filter_enabled=bool(row["ai_filter_enabled"])
-            if "ai_filter_enabled" in row.keys()
-            else False,
-            ai_filter_prompt=row["ai_filter_prompt"]
-            if "ai_filter_prompt" in row.keys()
-            else None,
-            ai_filter_ref_count=(row["ai_filter_ref_count"] or 0)
-            if "ai_filter_ref_count" in row.keys()
-            else 0,
+            ai_filter_enabled=bool(row["ai_filter_enabled"]),
+            ai_filter_prompt=row["ai_filter_prompt"],
+            ai_filter_ref_count=row["ai_filter_ref_count"] or 0,
+            ai_filter_batch_enabled=bool(row["ai_filter_batch_enabled"]),
+            ai_filter_drain_through_id=row["ai_filter_drain_through_id"],
+            ai_filter_drain_batch_size=row["ai_filter_drain_batch_size"],
             enable_proxy=bool(row["enable_proxy"]),
             stop=bool(row["stop"]),
-            visible_in_panel=bool(row["visible_in_panel"])
-            if "visible_in_panel" in row.keys()
-            else True,
+            visible_in_panel=bool(row["visible_in_panel"]),
             error_count=row["error_count"] or 0,
             last_fetch=datetime.fromisoformat(row["last_fetch"])
             if row["last_fetch"]
@@ -508,6 +331,7 @@ class Database:
 
     async def update_subscription(self, sub: RSSSubscription) -> None:
         async with self._acquire() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             await conn.execute(
                 """
                 UPDATE subscriptions SET
@@ -515,6 +339,7 @@ class Database:
                     cookies = ?, black_keyword = ?, content_to_remove = ?,
                     max_image_number = ?, ai_summary_enabled = ?,
                     ai_filter_enabled = ?, ai_filter_prompt = ?, ai_filter_ref_count = ?,
+                    ai_filter_batch_enabled = ?,
                     enable_proxy = ?, stop = ?,
                     error_count = ?, last_fetch = ?, etag = ?, last_modified = ?
                 WHERE id = ?
@@ -532,6 +357,7 @@ class Database:
                     1 if sub.ai_filter_enabled else 0,
                     (sub.ai_filter_prompt or "").strip() or None,
                     max(0, int(sub.ai_filter_ref_count or 0)),
+                    1 if sub.ai_filter_batch_enabled else 0,
                     1 if sub.enable_proxy else 0,
                     1 if sub.stop else 0,
                     sub.error_count,
@@ -541,7 +367,29 @@ class Database:
                     sub.id,
                 ),
             )
+            if sub.ai_filter_enabled and sub.ai_filter_batch_enabled:
+                await self._validate_batch_config(conn)
             await conn.commit()
+
+    async def update_subscription_fetch_state(
+        self, sub: RSSSubscription, *, pause_for_errors: bool = False
+    ) -> None:
+        """Persist fetch bookkeeping without overwriting concurrently edited config.
+
+        ``stop`` is intentionally untouched unless the scheduler explicitly passes
+        ``pause_for_errors=True`` after reaching its max-error threshold. In
+        particular, a stale ``sub.stop`` value never resumes or pauses a feed.
+        """
+        if sub.id is None:
+            return
+        async with self._acquire() as conn:
+            await conn.execute(
+                "UPDATE subscriptions SET error_count = ?, last_fetch = ?, "
+                "etag = ?, last_modified = ?, stop = CASE WHEN ? THEN 1 ELSE stop END "
+                "WHERE id = ? AND url = ?",
+                (sub.error_count, sub.last_fetch.isoformat() if sub.last_fetch else None,
+                 sub.etag, sub.last_modified, pause_for_errors, sub.id, sub.url),
+            )
 
     async def delete_subscription(self, sub_id: int) -> None:
         async with self._acquire() as conn:
@@ -576,12 +424,15 @@ class Database:
         if key not in GLOBAL_CONFIGURABLE_FIELDS:
             raise ValueError(f"Field '{key}' is not configurable")
         async with self._acquire() as conn:
-            if isinstance(value, bool):
-                value = 1 if value else 0
+            mode_change = key in ("ai_filter_enabled", "ai_filter_batch_enabled")
+            if mode_change:
+                await conn.execute("BEGIN IMMEDIATE")
             await conn.execute(
                 f"UPDATE subscriptions SET {key} = ? WHERE id = ?",
                 (value, subscription_id),
             )
+            if mode_change and value:
+                await self._validate_batch_config(conn)
             await conn.commit()
 
     # ==================== Article Operations ====================
@@ -607,9 +458,8 @@ class Database:
             ai_filter_checked_at=datetime.fromisoformat(row["ai_filter_checked_at"])
             if row["ai_filter_checked_at"]
             else None,
-            duplicate_of=int(row["duplicate_of"])
-            if "duplicate_of" in row.keys() and row["duplicate_of"] is not None
-            else None,
+            ai_filter_batch_state=row["ai_filter_batch_state"],
+            duplicate_of=row["duplicate_of"],
         )
 
     async def add_article(self, article: RSSArticle) -> Optional[int]:
@@ -624,9 +474,16 @@ class Database:
                     INSERT INTO articles (
                         subscription_id, title, content, link, guid, author,
                         published_at, fetched_at, is_sent, image_urls, content_hash,
-                        link_key, title_key, date_key, duplicate_of
+                        link_key, title_key, date_key, duplicate_of,
+                        ai_filter_batch_state
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        CASE WHEN ? IS NULL AND EXISTS (
+                            SELECT 1 FROM subscriptions
+                            WHERE id = ? AND ai_filter_enabled = 1
+                            AND ai_filter_batch_enabled = 1
+                        ) THEN 1 ELSE 0 END
+                    )
                     """,
                     (
                         article.subscription_id,
@@ -644,6 +501,8 @@ class Database:
                         title_key,
                         date_key,
                         article.duplicate_of,
+                        article.duplicate_of,
+                        article.subscription_id,
                     ),
                 )
                 await conn.commit()
@@ -670,6 +529,7 @@ class Database:
             "SELECT COALESCE(a.duplicate_of, a.id) AS canonical FROM articles a "
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "WHERE a.subscription_id != ? "
+            "AND a.ai_filter_batch_state != 1 "
             "AND (? = 0 OR s.visible_in_panel = 1) "
         )
         visibility = 1 if incoming_visible else 0
@@ -699,15 +559,6 @@ class Database:
                     return int(row[0])
         return None
 
-    async def article_exists(self, subscription_id: int, guid: str, link: str) -> bool:
-        content_hash = self._hash_content(guid, link)
-        async with self._acquire() as conn:
-            cursor = await conn.execute(
-                "SELECT 1 FROM articles WHERE subscription_id = ? AND content_hash = ?",
-                (subscription_id, content_hash),
-            )
-            return await cursor.fetchone() is not None
-
     async def get_unchecked_articles(
         self, subscription_id: int, limit: int = 50, exclude_ids: Optional[List[int]] = None
     ) -> List[RSSArticle]:
@@ -727,6 +578,7 @@ class Database:
                 SELECT * FROM articles
                 WHERE subscription_id = ?
                 AND ai_filter_result IS NULL
+                AND ai_filter_batch_state != 1
                 AND duplicate_of IS NULL
                 AND title IS NOT NULL AND title != ''
                 {exclude_clause}
@@ -744,6 +596,7 @@ class Database:
                 """
                 SELECT * FROM articles
                 WHERE subscription_id = ? AND is_sent = 0
+                AND ai_filter_batch_state != 1
                 AND duplicate_of IS NULL
                 ORDER BY published_at DESC, fetched_at DESC
                 """,
@@ -752,33 +605,18 @@ class Database:
             rows = await cursor.fetchall()
             return [self._row_to_article(row) for row in rows]
 
-    async def mark_articles_sent(self, article_ids: List[int]) -> None:
-        if not article_ids:
-            return
-        async with self._acquire() as conn:
-            placeholders = ",".join("?" * len(article_ids))
-            await conn.execute(
-                f"UPDATE articles SET is_sent = 1 WHERE id IN ({placeholders})",
-                article_ids,
-            )
-            await conn.commit()
-
     async def get_recent_articles(
-        self, subscription_id: Optional[int] = None, limit: int = 20
+        self, subscription_id: Optional[int] = None, limit: int = 20, *, for_digest: bool = False
     ) -> List[RSSArticle]:
+        query = "SELECT * FROM articles WHERE duplicate_of IS NULL AND ai_filter_batch_state != 1"
+        params = []
+        if subscription_id:
+            query += " AND subscription_id = ?"
+            params.append(subscription_id)
+        if for_digest:
+            query += " AND (ai_filter_batch_state != 2 OR ai_filter_result = 0)"
         async with self._acquire() as conn:
-            if subscription_id:
-                cursor = await conn.execute(
-                    "SELECT * FROM articles WHERE subscription_id = ? AND duplicate_of IS NULL "
-                    "ORDER BY fetched_at DESC LIMIT ?",
-                    (subscription_id, limit),
-                )
-            else:
-                cursor = await conn.execute(
-                    "SELECT * FROM articles WHERE duplicate_of IS NULL "
-                    "ORDER BY fetched_at DESC LIMIT ?",
-                    (limit,),
-                )
+            cursor = await conn.execute(query + " ORDER BY fetched_at DESC LIMIT ?", [*params, limit])
             rows = await cursor.fetchall()
             return [self._row_to_article(row) for row in rows]
 
@@ -787,6 +625,7 @@ class Database:
     async def add_subscriber(self, subscriber: Subscriber) -> Optional[int]:
         async with self._acquire() as conn:
             try:
+                await conn.execute("BEGIN IMMEDIATE")
                 cursor = await conn.execute(
                     "INSERT INTO subscribers (subscription_id, umo, personal_config) VALUES (?, ?, ?)",
                     (
@@ -795,7 +634,6 @@ class Database:
                         json.dumps(subscriber.personal_config),
                     ),
                 )
-                await conn.commit()
                 subscriber_id = cursor.lastrowid
                 if subscriber_id:
                     # Mark all existing articles as sent to new subscriber
@@ -803,12 +641,14 @@ class Database:
                         """
                         INSERT OR IGNORE INTO article_sent (article_id, subscriber_id)
                         SELECT id, ? FROM articles WHERE subscription_id = ?
+                        AND ai_filter_batch_state != 1
                         """,
                         (subscriber_id, subscriber.subscription_id),
                     )
-                    await conn.commit()
+                await conn.commit()
                 return subscriber_id
             except aiosqlite.IntegrityError:
+                await conn.rollback()
                 return None
 
     async def get_subscribers(self, subscription_id: int) -> List[Subscriber]:
@@ -865,6 +705,7 @@ class Database:
                     """
                     INSERT OR IGNORE INTO article_sent (article_id, subscriber_id)
                     SELECT id, ? FROM articles WHERE subscription_id = ?
+                    AND ai_filter_batch_state != 1
                     """,
                     (subscriber.id, subscriber.subscription_id),
                 )
@@ -887,6 +728,7 @@ class Database:
                 SELECT a.* FROM articles a
                 WHERE a.subscription_id = ?
                 AND a.duplicate_of IS NULL
+                AND a.ai_filter_batch_state != 1
                 AND a.id NOT IN (
                     SELECT article_id FROM article_sent WHERE subscriber_id = ?
                 )
@@ -901,7 +743,11 @@ class Database:
                 cutoff = self._retention_cutoff(recent_days)
                 articles = [
                     a for a in articles
-                    if self._normalize_datetime(a.published_at or a.fetched_at) >= cutoff
+                    if self._normalize_datetime(
+                        a.ai_filter_checked_at
+                        if a.ai_filter_batch_state == 2 and a.ai_filter_checked_at
+                        else (a.published_at or a.fetched_at)
+                    ) >= cutoff
                 ]
             return articles
 
@@ -1030,6 +876,8 @@ class Database:
 
     async def set_board_config(self, key: str, value: Optional[str]) -> None:
         async with self._acquire() as conn:
+            if key == "ai_filter_batch_size":
+                await conn.execute("BEGIN IMMEDIATE")
             if value is None:
                 await conn.execute("DELETE FROM board_config WHERE key = ?", (key,))
             else:
@@ -1038,36 +886,16 @@ class Database:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, value),
                 )
+            if key == "ai_filter_batch_size":
+                await self._validate_batch_config(conn)
             await conn.commit()
-
-    async def take_board_config(self, key: str) -> Optional[str]:
-        """取出并删除一个 board_config 键（先读后按值删，避免吞掉新写入）。
-
-        用于跨进程的一次性请求，例如展板「更新全部」写给 scheduler 的抓取请求：
-        只有取到值的一方执行，另一个进程拿不到同一份请求。
-        """
-        async with self._acquire() as conn:
-            try:
-                cursor = await conn.execute(
-                    "SELECT value FROM board_config WHERE key = ?", (key,)
-                )
-                row = await cursor.fetchone()
-            except Exception:
-                return None
-            if row is None:
-                return None
-            value = row["value"]
-            await conn.execute(
-                "DELETE FROM board_config WHERE key = ? AND value = ?", (key, value)
-            )
-            await conn.commit()
-            return value
 
     # ==================== AI Filter Cache Operations ====================
 
-    async def get_article_ai_filter_results(
-        self, article_ids: List[int]
-    ) -> dict[int, bool]:
+    async def get_filter_cache(
+        self, article_ids: List[int], *, pending: bool
+    ) -> dict[int, Optional[bool]]:
+        """Read eligibility and cached answers from the same snapshot under the filter lock."""
         if not article_ids:
             return {}
         async with self._acquire() as conn:
@@ -1075,26 +903,137 @@ class Database:
             cursor = await conn.execute(
                 f"""
                 SELECT id, ai_filter_result FROM articles
-                WHERE id IN ({placeholders}) AND ai_filter_result IS NOT NULL
+                WHERE id IN ({placeholders}) AND (ai_filter_batch_state = 1) = ?
                 """,
-                article_ids,
+                [*article_ids, pending],
             )
             rows = await cursor.fetchall()
-            return {int(row["id"]): bool(row["ai_filter_result"]) for row in rows}
+            return {aid: bool(value) if value is not None else None for aid, value in rows}
 
-    async def set_article_ai_filter_results(self, results: dict[int, bool]) -> None:
+    async def set_article_ai_filter_results(
+        self, results: dict[int, bool], release_pending: bool = False
+    ) -> List[int]:
         if not results:
-            return
+            return []
         checked_at = datetime.now(timezone.utc).isoformat()
         async with self._acquire() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            released_ids: List[int] = []
+            if release_pending:
+                ids = list(results)
+                placeholders = ",".join("?" * len(ids))
+                cursor = await conn.execute(
+                    f"SELECT id FROM articles WHERE ai_filter_batch_state = 1 "
+                    f"AND id IN ({placeholders}) ORDER BY id ASC",
+                    ids,
+                )
+                released_ids = [int(row[0]) for row in await cursor.fetchall()]
             await conn.executemany(
-                "UPDATE articles SET ai_filter_result = ?, ai_filter_checked_at = ? WHERE id = ?",
+                "UPDATE articles SET ai_filter_result = ?, ai_filter_checked_at = ?, "
+                "ai_filter_batch_state = CASE WHEN ? THEN 2 ELSE ai_filter_batch_state END "
+                "WHERE id = ? AND ai_filter_batch_state = ?",
                 [
-                    (1 if is_dup else 0, checked_at, aid)
+                    (is_dup, checked_at, release_pending, aid, int(release_pending))
                     for aid, is_dup in results.items()
                 ],
             )
             await conn.commit()
+            return released_ids
+
+    async def get_pending_ai_filter_articles(
+        self,
+        subscription_id: int,
+        limit: int,
+        *,
+        through_id: int,
+        after_id: int,
+        retry_before: str,
+    ) -> List[RSSArticle]:
+        """Get eligible pending articles in stable insertion/FIFO order."""
+        if limit <= 0:
+            return []
+        async with self._acquire() as conn:
+            # Filtering uses only IDs and titles. A malformed date or body must not
+            # prevent another article from being reviewed.
+            rows = await conn.execute_fetchall(
+                "SELECT id, title FROM articles WHERE subscription_id = ? "
+                "AND ai_filter_batch_state = 1 AND duplicate_of IS NULL AND reviewable_title(title) "
+                "AND id > ? AND id <= ? AND (ai_filter_checked_at IS NULL OR ai_filter_checked_at <= ?) "
+                "ORDER BY id LIMIT ?",
+                (subscription_id, after_id, through_id, retry_before, limit),
+            )
+            return [RSSArticle(id=aid, subscription_id=subscription_id, title=title) for aid, title in rows]
+
+    async def get_pending_ai_filter_max_id(self, subscription_id: int) -> Optional[int]:
+        async with self._acquire() as conn:
+            cursor = await conn.execute(
+                "SELECT MAX(id) FROM articles "
+                "WHERE subscription_id = ? AND ai_filter_batch_state = 1",
+                (subscription_id,),
+            )
+            return (await cursor.fetchone())[0]
+
+    async def get_due_drains(self, retry_before: str) -> List[RSSSubscription]:
+        """A config change wakes the owner even for a paused feed or a long fetch interval."""
+        async with self._acquire() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT * FROM subscriptions s WHERE s.ai_filter_drain_through_id IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM articles a WHERE a.subscription_id = s.id
+                    AND a.ai_filter_batch_state = 1 AND a.id <= s.ai_filter_drain_through_id
+                    AND reviewable_title(a.title) AND a.duplicate_of IS NULL
+                    AND (a.ai_filter_checked_at IS NULL OR a.ai_filter_checked_at <= ?)
+                )
+                """,
+                (retry_before,),
+            )
+            return [self._row_to_sub(row) for row in await cursor.fetchall()]
+
+    async def previous_drains(self, subscription_id: int) -> List[tuple[int, int]]:
+        async with self._acquire() as conn:
+            cursor = await conn.execute(
+                "SELECT through_id, batch_size FROM ai_filter_previous_drains "
+                "WHERE subscription_id = ? ORDER BY through_id", (subscription_id,)
+            )
+            return [(cutoff, size) for cutoff, size in await cursor.fetchall()]
+
+    async def record_batch_review_failure(
+        self, article_ids: List[int], *, attempted_at: Optional[datetime] = None
+    ) -> None:
+        """Persist a bounded retry delay without marking an article as reviewed."""
+        if not article_ids:
+            return
+        checked_at = (attempted_at or datetime.now(timezone.utc)).isoformat()
+        placeholders = ",".join("?" * len(article_ids))
+        async with self._acquire() as conn:
+            await conn.execute(
+                f"UPDATE articles SET ai_filter_checked_at = ? "
+                f"WHERE ai_filter_batch_state = 1 AND id IN ({placeholders})",
+                [checked_at, *article_ids],
+            )
+            await conn.commit()
+
+    async def clear_ai_filter_drain_if_complete(
+        self, subscription_id: int, cutoff_id: int
+    ) -> bool:
+        """Clear only the exact drain generation whose pending work is finished."""
+        async with self._acquire() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cursor = await conn.execute(
+                "UPDATE subscriptions SET ai_filter_drain_through_id = NULL, "
+                "ai_filter_drain_batch_size = NULL "
+                "WHERE id = ? AND ai_filter_drain_through_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM articles WHERE subscription_id = ? "
+                "AND ai_filter_batch_state = 1 AND id <= ?)",
+                (subscription_id, cutoff_id, subscription_id, cutoff_id),
+            )
+            if cursor.rowcount:
+                await conn.execute(
+                    "DELETE FROM ai_filter_previous_drains WHERE subscription_id = ?", (subscription_id,)
+                )
+            await conn.commit()
+            return bool(cursor.rowcount)
 
     async def get_subscription_ai_filter_candidates(
         self, subscription_id: int, exclude_article_ids: List[int], limit: int = 50
@@ -1121,6 +1060,7 @@ class Database:
                 WHERE subscription_id = ?
                 AND title IS NOT NULL AND title != ''
                 AND duplicate_of IS NULL
+                AND ai_filter_batch_state != 1
                 AND (ai_filter_result IS NULL OR ai_filter_result = 0)
                 {exclude_clause}
                 ORDER BY fetched_at DESC, id DESC
@@ -1274,8 +1214,8 @@ class Database:
         """清理旧文章。
 
         两个条件同时满足才删除：
-          1) 抓取时间早于 retention_days（用 fetched_at，不用 published_at——
-             新抓到的旧视频/旧文章不会因为发布时间早而被立刻删掉）；
+          1) 普通文章按 fetched_at、批量过滤释放的文章按 ai_filter_checked_at
+             计算 retention_days，避免刚释放的旧文章被立即清理；
           2) 该订阅源内比它更新的文章数已达到 keep_min_articles。
         keep_min_articles=0 表示不保留下限，只看时间条件。
         """
@@ -1292,12 +1232,19 @@ class Database:
                 INSERT INTO _airss_cleanup_ids (id)
                 SELECT id FROM (
                     SELECT id,
-                           COALESCE(fetched_at, published_at) AS ts,
+                           CASE WHEN ai_filter_batch_state = 2
+                                THEN COALESCE(ai_filter_checked_at, fetched_at, published_at)
+                                ELSE COALESCE(fetched_at, published_at)
+                           END AS ts,
                            ROW_NUMBER() OVER (
-                               PARTITION BY subscription_id
-                               ORDER BY COALESCE(fetched_at, published_at) DESC, id DESC
-                           ) AS rn
+                                PARTITION BY subscription_id
+                                ORDER BY CASE WHEN ai_filter_batch_state = 2
+                                              THEN COALESCE(ai_filter_checked_at, fetched_at, published_at)
+                                              ELSE COALESCE(fetched_at, published_at)
+                                         END DESC, id DESC
+                            ) AS rn
                     FROM articles
+                    WHERE ai_filter_batch_state != 1
                 )
                 WHERE ts IS NOT NULL AND ts < ?
                   AND (? <= 0 OR rn > ?)

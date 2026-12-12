@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, List
+from typing import Any
 
 from .config import AIRSSConfig
 from .database import Database
-from .fetcher import RSSFetcher
+from .jobs import JobError
 from .models import RSSGroup, RSSSubscription, Subscriber
 from .scheduler import RSSScheduler
 
@@ -49,12 +49,10 @@ class RSSCommandHandlers:
         self,
         db: Database,
         scheduler: RSSScheduler,
-        fetcher: RSSFetcher,
         config: AIRSSConfig,
     ):
         self.db = db
         self.scheduler = scheduler
-        self.fetcher = fetcher
         self.config = config
 
     async def cmd_rss_list(self, raw_args: str) -> str:
@@ -95,8 +93,11 @@ class RSSCommandHandlers:
 
         # Probe feed for title if name is omitted
         if not name:
-            res = await self.fetcher.fetch_feed(url)
-            name = res.feed_title or "未命名订阅"
+            try:
+                res = await self.scheduler.jobs.request("probe", {"url": url})
+            except JobError as exc:
+                return f"⚠️ 无法完成订阅源探测：{exc}"
+            name = res.get("feed_title") or "未命名订阅"
 
         sub = RSSSubscription(
             name=name,
@@ -142,6 +143,7 @@ class RSSCommandHandlers:
     async def cmd_rss_update(self, raw_args: str) -> str:
         """Trigger immediate fetch: /rssupdate [id]."""
         arg = raw_args.strip()
+        sub_id = None
         if arg:
             if not arg.isdigit():
                 return "❌ 用法: `/rssupdate [ID]`"
@@ -149,16 +151,14 @@ class RSSCommandHandlers:
             sub = await self.db.get_subscription(sub_id)
             if not sub:
                 return f"⚠️ 未找到 ID 为 {sub_id} 的订阅"
-            new_count = await self.scheduler.fetch_subscription(sub)
-            return f"🔄 抓取完成：`[ID {sub_id}]` **{sub.name}**，发现 {new_count} 篇新文章。"
-
-        subs = await self.db.get_all_subscriptions()
-        total_new = 0
-        for s in subs:
-            if not s.stop:
-                count = await self.scheduler.fetch_subscription(s)
-                total_new += count
-        return f"🔄 全部活跃订阅源抓取完成，共发现 {total_new} 篇新文章。"
+        try:
+            result = await self.scheduler.jobs.request("fetch", {"subscription_id": sub_id})
+        except JobError as exc:
+            return f"⚠️ 抓取任务未完成：{exc}"
+        if sub_id is not None:
+            return f"🔄 抓取完成：`[ID {sub_id}]` **{sub.name}**，发现 {result['new_articles_count']} 篇新文章。"
+        failed = f"其中 {result['failed']} 个订阅源失败。" if result.get("failed") else ""
+        return f"🔄 全部活跃订阅源抓取完成，共发现 {result['total_new_articles']} 篇新文章。{failed}"
 
     async def cmd_rss_group(self, raw_args: str) -> str:
         """Manage groups: /rssgroup [list|add|rename|model|del] [args]."""
@@ -263,11 +263,10 @@ def register_all_commands(
     ctx: Any,
     db: Database,
     scheduler: RSSScheduler,
-    fetcher: RSSFetcher,
     config: AIRSSConfig,
 ) -> None:
     """Register slash commands into Hermes Agent."""
-    handlers = RSSCommandHandlers(db, scheduler, fetcher, config)
+    handlers = RSSCommandHandlers(db, scheduler, config)
 
     commands = [
         ("rsslist", handlers.cmd_rss_list, "列出所有 RSS 订阅源", ""),

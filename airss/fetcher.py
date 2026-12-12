@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Optional, Set
+from typing import List, Optional
 from urllib.parse import quote, urlsplit
 
 import aiohttp
@@ -168,9 +167,12 @@ class RSSFetcher:
         for entry in entries:
             try:
                 guid = entry.get("id") or entry.get("guid") or entry.get("link", "")
-                title = entry.get("title", "Untitled")
+                title = entry.get("title")
                 if isinstance(title, dict):
-                    title = title.get("value", "Untitled")
+                    title = title.get("value")
+                # Preserve missing titles until the subscription's review policy is known.
+                if not isinstance(title, str) or not title.strip():
+                    title = ""
 
                 content = ""
                 raw_content = entry.get("content")
@@ -229,8 +231,3 @@ class RSSFetcher:
                 continue
 
         return articles
-
-def detect_new_articles(
-    articles: List[RSSArticle], existing_guids: Set[str]
-) -> List[RSSArticle]:
-    return [a for a in articles if a.guid not in existing_guids]

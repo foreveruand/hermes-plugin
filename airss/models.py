@@ -22,6 +22,7 @@ GLOBAL_CONFIGURABLE_FIELDS = [
     "interval",
     "ai_summary_enabled",
     "ai_filter_enabled",
+    "ai_filter_batch_enabled",
     "ai_filter_prompt",
     "ai_filter_ref_count",
     "enable_proxy",
@@ -60,6 +61,11 @@ class RSSSubscription:
     last_fetch: Optional[datetime] = None
     etag: Optional[str] = None
     last_modified: Optional[str] = None
+    # Only release articles after a complete AI-reviewed batch.
+    ai_filter_batch_enabled: bool = False
+    # A captured drain lets an in-progress queue finish after filtering is disabled.
+    ai_filter_drain_through_id: Optional[int] = None
+    ai_filter_drain_batch_size: Optional[int] = None
 
 
 @dataclass
@@ -81,6 +87,8 @@ class RSSArticle:
     ai_filter_checked_at: Optional[datetime] = None
     # 入库时判定为跨订阅重复：指向保留文章的 id。
     duplicate_of: Optional[int] = None
+    # 0 = ordinary/legacy, 1 = pending batch review, 2 = successfully reviewed.
+    ai_filter_batch_state: int = 0
 
 
 @dataclass

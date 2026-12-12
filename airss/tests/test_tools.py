@@ -16,7 +16,7 @@ async def test_tools_crud(tmp_path):
     config = AIRSSConfig()
     fetcher = RSSFetcher()
     scheduler = RSSScheduler(None, db, fetcher, config)
-    handlers = AirssToolHandlers(db, scheduler, fetcher, config)
+    handlers = AirssToolHandlers(db, scheduler, fetcher)
 
     # 1. Add subscription tool
     res_add = await handlers.handle_rss_subscription(

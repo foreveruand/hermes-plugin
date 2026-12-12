@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -13,22 +12,26 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from .batch import AIBatchReviewService, retry_before
 from .config import AIRSSConfig
 from .database import Database
 from .delivery import MessageDelivery
 from .digest import DigestService
 from .fetcher import RSSFetcher
 from .filter import AIFilterService
-from .models import RSSArticle, RSSGroup, RSSSubscription, Subscriber
+from .jobs import JobQueue
+from .models import RSSArticle, RSSSubscription, Subscriber
+from .process_lock import worker_lock
+from .reader import TranslationError, run_cover_task, run_translate_task
 from .render import render_digest_images
 
 logger = logging.getLogger("airss")
 
-# 展板「更新全部」桥：面板进程写请求，gateway 的 scheduler 取走并执行。
-_MANUAL_FETCH_REQUEST_KEY = "manual_fetch_request"
-_MANUAL_FETCH_STATUS_KEY = "manual_fetch_status"
+
+class _JobPersistenceError(RuntimeError):
+    """A claimed job needs recovery by the next worker loop."""
 
 
 def match_cron_field(field_str: str, val: int, min_val: int, max_val: int) -> bool:
@@ -89,12 +92,6 @@ def is_schedule_due(schedule: str, dt: datetime) -> bool:
     return False
 
 
-_SCHEDULER_THREAD: Optional[threading.Thread] = None
-_SCHEDULER_STOP_EVENT = threading.Event()
-_SCHEDULER_GENERATION = 0
-_SCHEDULER_LOCK = threading.Lock()
-
-
 class RSSScheduler:
     """Manages periodic feed fetches and scheduled digest distributions."""
 
@@ -107,6 +104,8 @@ class RSSScheduler:
         delivery: Optional[MessageDelivery] = None,
         filter_service: Optional[AIFilterService] = None,
         digest_service: Optional[DigestService] = None,
+        profile_dir: Optional[Path] = None,
+        owner_check: Optional[Callable[[], bool]] = None,
     ):
         self.ctx = ctx
         self.db = db
@@ -117,128 +116,242 @@ class RSSScheduler:
             telegram_bot_token=config.delivery_config.get("telegram_bot_token", ""),
         )
         self.filter_service = filter_service or AIFilterService(db, config)
+        self.batch_review = AIBatchReviewService(db, self.filter_service)
         self.digest_service = digest_service or DigestService(
             db, config, llm_facade=getattr(ctx, "llm", None) if ctx else None
         )
+        self.profile_dir = profile_dir
+        self.owner_check = owner_check
+        self.jobs = JobQueue(db.db_path)
 
-        self.running: bool = False
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
         self._last_digest_runs: Dict[str, str] = {}  # group_id:schedule -> YYYY-MM-DD-HH:MM
 
     def start(self) -> None:
         """Start the background scheduler task in a dedicated daemon thread."""
-        global _SCHEDULER_THREAD, _SCHEDULER_STOP_EVENT, _SCHEDULER_GENERATION
         self.stop()
-        self.running = True
-        _SCHEDULER_STOP_EVENT.clear()
-        with _SCHEDULER_LOCK:
-            _SCHEDULER_GENERATION += 1
-            gen = _SCHEDULER_GENERATION
-            t = threading.Thread(
-                target=self._worker_thread_main,
-                args=(gen, _SCHEDULER_STOP_EVENT),
-                name=f"airss-scheduler-{gen}",
-                daemon=True,
-            )
-            t.start()
-            _SCHEDULER_THREAD = t
-            logger.info(
-                "AIRSS scheduler worker thread started (gen=%d, pid=%d)",
-                gen,
-                os.getpid(),
-            )
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+        self._thread = threading.Thread(
+            target=self._worker_thread_main,
+            args=(stop_event,),
+            name="airss-scheduler",
+            daemon=True,
+        )
+        self._thread.start()
 
-    def _worker_thread_main(self, gen: int, stop_event: threading.Event) -> None:
+    def _worker_thread_main(self, stop_event: threading.Event) -> None:
         try:
             from hermes_constants import get_hermes_home, set_hermes_home_override
             from agent.secret_scope import build_profile_secret_scope, set_secret_scope
-            phome = getattr(getattr(self.ctx, "_manager", None), "home_path", None)
+            phome = self.profile_dir or getattr(getattr(self.ctx, "_manager", None), "home_path", None)
             if not phome:
                 phome = get_hermes_home()
             set_hermes_home_override(str(phome))
             set_secret_scope(build_profile_secret_scope(phome), profile_home=str(phome))
         except Exception as exc:
             logger.warning("Failed to initialize secret scope in scheduler thread: %s", exc)
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(self._run_loop(gen, stop_event))
-        finally:
+        lock = worker_lock(self.db.db_path)
+        while not stop_event.is_set():
+            if self.owner_check and not self.owner_check():
+                return
             try:
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:
-                pass
-            loop.close()
+                if not lock.try_acquire():
+                    stop_event.wait(1.0)
+                    continue
+                logger.info("AIRSS business worker acquired profile lock (pid=%d)", os.getpid())
+                # Wait for async generators and executor work before handing over the lock.
+                asyncio.run(self._run_loop(stop_event))
+            except Exception as exc:
+                logger.error("AIRSS business worker stopped unexpectedly (%s)", type(exc).__name__)
+            finally:
+                lock.release()
+            if not stop_event.is_set():
+                stop_event.wait(2.0)
 
     def stop(self) -> None:
         """Stop background scheduler."""
-        global _SCHEDULER_THREAD, _SCHEDULER_STOP_EVENT
-        self.running = False
-        _SCHEDULER_STOP_EVENT.set()
-        with _SCHEDULER_LOCK:
-            if _SCHEDULER_THREAD and _SCHEDULER_THREAD.is_alive():
-                _SCHEDULER_THREAD.join(timeout=2.0)
-            _SCHEDULER_THREAD = None
+        self._stop_event.set()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._thread = None
 
-    async def _run_loop(self, gen: int, stop_event: threading.Event) -> None:
-        """Periodic loop checking fetches and digest cron schedules."""
-        logger.info(
-            "AIRSS scheduler background worker running (gen=%d, pid=%d)",
-            gen,
-            os.getpid(),
+    def _stopping(self, stop_event: Optional[threading.Event] = None) -> bool:
+        return (stop_event or self._stop_event).is_set() or (
+            self.owner_check is not None and not self.owner_check()
         )
-        # On startup: perform an immediate backlog recovery check for unpushed articles (<24h)
+
+    async def _run_loop(self, stop_event: threading.Event) -> None:
         try:
-            await self.recover_unpushed_backlogs()
-        except Exception as exc:
-            logger.error("Error during initial backlog recovery: %s", exc, exc_info=True)
+            await self.db.init_db()
+            await asyncio.to_thread(self.jobs.interrupt_running)
+            await asyncio.to_thread(self.jobs.board_fetch, legacy_only=True)
+            await self._serve(stop_event)
+        finally:
+            await self.db.close_current_loop()
 
-        last_backlog_check = datetime.now(timezone.utc)
+    async def _serve(self, stop_event: threading.Event) -> None:
+        """Process manual requests promptly and run periodic work from the first tick."""
+        next_backlog_check = next_periodic_check = 0.0
 
-        while self.running and not stop_event.is_set():
-            with _SCHEDULER_LOCK:
-                if _SCHEDULER_GENERATION != gen:
-                    logger.info("AIRSS scheduler gen=%d superseded by %d, stopping", gen, _SCHEDULER_GENERATION)
-                    break
+        while not self._stopping(stop_event):
             try:
+                await self._handle_jobs(stop_event)
+                if self._stopping(stop_event):
+                    break
+                for sub in await self.db.get_due_drains(retry_before()):
+                    if self._stopping(stop_event):
+                        return
+                    released = await self._run_batch_review(sub)
+                    if released and not sub.stop:
+                        await self.deliver_subscription_articles(sub, set(released))
+                if time.monotonic() < next_periodic_check:
+                    await asyncio.sleep(1)
+                    continue
+                next_periodic_check = time.monotonic() + 30
                 now = datetime.now()
-                now_utc = datetime.now(timezone.utc)
 
-                # 0. 展板「更新全部」留下的手动抓取请求（只在 gateway 里执行）
-                await self._handle_manual_fetch()
-
-                # 1. Check subscriptions due for fetch
-                await self._check_and_fetch_due_subscriptions(now)
-
-                # 2. Check periodic backlog recovery (default 5 minutes)
-                backlog_interval_mins = max(1, int(self.config.fetch_config.get("backlog_interval", 5) or 5))
-                if (now_utc - last_backlog_check).total_seconds() >= backlog_interval_mins * 60:
-                    last_backlog_check = now_utc
-                    try:
-                        await self.recover_unpushed_backlogs()
-                    except Exception as exc:
-                        logger.error(f"Error during periodic backlog recovery: {exc}", exc_info=True)
-
-                # 3. Check group digest schedules
+                if time.monotonic() >= next_backlog_check:
+                    minutes = max(1, int(self.config.fetch_config.get("backlog_interval", 5) or 5))
+                    next_backlog_check = time.monotonic() + minutes * 60
+                    await self.recover_unpushed_backlogs()
+                if self._stopping(stop_event):
+                    break
+                await self._check_and_fetch_due_subscriptions(datetime.now(timezone.utc))
+                if self._stopping(stop_event):
+                    break
                 await self._check_group_digests(now)
 
                 # 3. Daily cleanup at 03:00
                 if now.hour == 3 and now.minute == 0:
                     retention_days, keep_min = await self._cleanup_settings()
                     await self.db.cleanup_old_articles(retention_days, keep_min)
+                    await asyncio.to_thread(self.jobs.cleanup)
                     log_enabled, log_days, log_max = await self._ai_log_settings()
                     if log_enabled:
                         await self.db.cleanup_ai_request_logs(log_days, log_max)
 
             except asyncio.CancelledError:
                 break
+            except _JobPersistenceError:
+                raise
             except Exception as exc:
                 logger.error(f"Error in AIRSS scheduler loop: {exc}", exc_info=True)
 
-            # Sleep 30 seconds before next check, checking stop_event every second
-            for _ in range(30):
-                if not self.running or stop_event.is_set():
-                    break
-                await asyncio.sleep(1)
+            await asyncio.sleep(1)
+
+    async def _handle_jobs(self, stop_event: Optional[threading.Event] = None) -> None:
+        """Run submitted operations only while this worker owns the profile lock."""
+        for _ in range(3):
+            if self._stopping(stop_event):
+                return
+            job = await asyncio.to_thread(self.jobs.claim)
+            if job is None:
+                return
+            logger.info("AIRSS job started: id=%s kind=%s pid=%s", job["id"], job["kind"], os.getpid())
+            try:
+                result = await self._execute_job(job["kind"], job["payload"], stop_event)
+            except Exception as exc:
+                logger.warning(
+                    "AIRSS job failed: id=%s kind=%s error=%s",
+                    job["id"], job["kind"], type(exc).__name__,
+                )
+                if isinstance(exc, LookupError) and job["kind"] in ("cover", "translate"):
+                    error = "文章不存在或尚未完成审核"
+                elif isinstance(exc, TranslationError):
+                    error = "翻译模型不可用或返回了无效结果，请检查模型配置和日志"
+                else:
+                    error = f"AIRSS 操作失败（{type(exc).__name__}）"
+                result = None
+            else:
+                error = ""
+            try:
+                await asyncio.to_thread(self.jobs.finish, job["id"], result, error)
+            except Exception as exc:
+                raise _JobPersistenceError("Failed to persist AIRSS job result") from exc
+
+    async def _execute_job(
+        self, kind: str, payload: dict, stop_event: Optional[threading.Event] = None
+    ) -> dict:
+        if kind == "fetch":
+            sub_id = payload.get("subscription_id")
+            if sub_id:
+                sub = await self.db.get_subscription(int(sub_id))
+                if not sub:
+                    raise ValueError("Subscription not found")
+                count = await self.fetch_subscription(sub)
+                if sub.error_count:
+                    raise RuntimeError("Feed request failed")
+                return {
+                    "success": True,
+                    "subscription_id": sub.id,
+                    "name": sub.name,
+                    "new_articles_count": count,
+                }
+            details = []
+            failed = 0
+            for sub in await self.db.get_all_subscriptions():
+                if self._stopping(stop_event):
+                    raise RuntimeError("AIRSS worker is stopping")
+                if sub.stop:
+                    continue
+                try:
+                    count = await self.fetch_subscription(sub)
+                except Exception as exc:
+                    logger.warning("Manual fetch failed for subscription %s (%s)", sub.id, type(exc).__name__)
+                    failed += 1
+                    continue
+                if sub.error_count:
+                    failed += 1
+                details.append({"id": sub.id, "name": sub.name, "new_articles": count})
+            return {
+                "success": not failed,
+                "failed": failed,
+                "total_new_articles": sum(item["new_articles"] for item in details),
+                "subscriptions": details,
+            }
+
+        if kind == "probe":
+            result = await self.fetcher.fetch_feed(str(payload.get("url") or ""))
+            return {"success": result.success, "feed_title": result.feed_title or ""}
+
+        if kind == "digest":
+            group_id = int(payload.get("group_id") or 1)
+            group = await self.db.get_group(group_id)
+            if not group:
+                raise ValueError("Group not found")
+            if payload.get("send"):
+                recipients = await self.run_group_digest(group_id)
+                return {
+                    "success": True,
+                    "message": f"Digest generated and sent to {recipients} recipients for group '{group.name}'",
+                    "recipients": recipients,
+                }
+            subscriptions = await self.db.get_subscriptions_by_group(group_id)
+            enabled = [sub for sub in subscriptions if sub.ai_summary_enabled]
+            if subscriptions and not enabled:
+                return {"success": True, "digest": "该分组下没有启用 AI 总结的订阅，请先在展板「订阅源」里为订阅打开总结开关。"}
+            articles = []
+            for sub in enabled:
+                if sub.id:
+                    articles.extend(await self.db.get_recent_articles(
+                        subscription_id=sub.id, limit=10, for_digest=True
+                    ))
+            if not articles:
+                return {"success": True, "digest": "该分组下暂无可用于生成摘要的文章。"}
+            digest, count = await self.digest_service.generate_digest(articles, group_id=group_id)
+            return {"success": True, "group_name": group.name, "article_count": count, "digest": digest}
+
+        if kind == "cover":
+            return await asyncio.to_thread(run_cover_task, self.db.db_path, int(payload["article_id"]))
+        if kind == "translate":
+            return await asyncio.to_thread(
+                run_translate_task, self.db.db_path, payload, getattr(self.ctx, "llm", None)
+            )
+
+        raise ValueError("Unknown AIRSS job")
 
     async def _cleanup_settings(self) -> Tuple[int, int]:
         """清理参数：展板「设置」页（board_config）优先，回退插件 storage_config。"""
@@ -307,96 +420,37 @@ class RSSScheduler:
 
     async def recover_unpushed_backlogs(self) -> None:
         """Scan active subscriptions and push any unpushed articles within the last 24 hours."""
-        try:
-            subscriptions = await self.db.get_all_subscriptions()
-            for sub in subscriptions:
-                if sub.stop:
-                    continue
+        for sub in await self.db.get_all_subscriptions():
+            if self._stopping():
+                break
+            if sub.stop:
+                continue
+            try:
+                await self._run_batch_review(sub)
                 await self.deliver_subscription_articles(sub, new_article_ids=set())
-        except Exception as exc:
-            logger.error("Error recovering unpushed backlogs: %s", exc, exc_info=True)
-
-    async def _handle_manual_fetch(self) -> None:
-        """执行展板提交的一次性「更新全部」请求。
-
-        面板进程只写 board_config 请求；这里原子取走，抓取全部未暂停的订阅，
-        把结果写回状态供面板轮询。推送、AI 过滤走与定时抓取完全相同的路径。
-        """
-        raw = await self.db.take_board_config(_MANUAL_FETCH_REQUEST_KEY)
-        if not raw:
-            return
-        try:
-            requested_at = str((json.loads(raw) or {}).get("requested_at") or "")
-        except Exception:
-            requested_at = ""
-        status = {
-            "state": "running",
-            "requested_at": requested_at,
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "fetched": 0,
-            "failed": 0,
-            "new_articles": 0,
-        }
-        await self.db.set_board_config(
-            _MANUAL_FETCH_STATUS_KEY, json.dumps(status, ensure_ascii=False)
-        )
-        try:
-            subscriptions = await self.db.get_all_subscriptions()
-            for sub in subscriptions:
-                if sub.stop:
-                    continue
-                try:
-                    new_count = await self.fetch_subscription(sub)
-                    status["fetched"] += 1
-                    status["new_articles"] += int(new_count or 0)
-                except Exception as exc:
-                    status["failed"] += 1
-                    logger.warning(
-                        "Manual fetch failed for subscription %s (%s): %s",
-                        sub.id,
-                        sub.name,
-                        exc,
-                    )
-            status["state"] = "error" if status["failed"] and not status["fetched"] else "done"
-        except Exception as exc:
-            status["state"] = "error"
-            status["error"] = str(exc)
-            logger.error("Manual fetch failed: %s", exc, exc_info=True)
-        status["finished_at"] = datetime.now(timezone.utc).isoformat()
-        await self.db.set_board_config(
-            _MANUAL_FETCH_STATUS_KEY, json.dumps(status, ensure_ascii=False)
-        )
-        logger.info(
-            "Manual fetch finished: %s new article(s), %s failed",
-            status["new_articles"],
-            status["failed"],
-        )
+            except Exception as exc:
+                logger.error("Backlog recovery failed for subscription %s (%s)", sub.id, type(exc).__name__)
 
     async def _check_and_fetch_due_subscriptions(self, now: datetime) -> None:
         subscriptions = await self.db.get_all_subscriptions()
         for sub in subscriptions:
+            if self._stopping():
+                break
             if sub.stop:
                 continue
 
-            # Check interval
-            interval_mins = max(1, sub.interval)
-            is_due = False
-            if sub.last_fetch is None:
-                is_due = True
-            else:
-                elapsed = (now.replace(tzinfo=timezone.utc) - sub.last_fetch.replace(tzinfo=timezone.utc)).total_seconds()
-                if elapsed >= interval_mins * 60:
-                    is_due = True
-
-            if is_due:
-                try:
-                    await self.fetch_subscription(sub)
-                except Exception as exc:
-                    logger.error(f"Error fetching subscription {sub.id} ({sub.name}): {exc}")
+            if sub.last_fetch:
+                last = sub.last_fetch if sub.last_fetch.tzinfo else sub.last_fetch.replace(tzinfo=timezone.utc)
+                if now - last < timedelta(minutes=max(1, sub.interval)):
+                    continue
+            try:
+                await self.fetch_subscription(sub)
+            except Exception as exc:
+                logger.error("Error fetching subscription %s (%s)", sub.id, type(exc).__name__)
 
     async def fetch_subscription(self, sub: RSSSubscription) -> int:
         """Fetch a single subscription, store articles, and deliver unsent updates."""
-        logger.info(f"Fetching RSS feed for subscription {sub.id}: {sub.name} ({sub.url})")
+        logger.info("Fetching RSS feed for subscription %s", sub.id)
         res = await self.fetcher.fetch_feed(
             url=sub.url,
             etag=sub.etag,
@@ -410,12 +464,12 @@ class RSSScheduler:
         if not res.success:
             sub.error_count += 1
             max_errors = int(self.config.fetch_config.get("max_error_count", 100))
-            if sub.error_count >= max_errors:
-                sub.stop = True
+            pause = sub.error_count >= max_errors
+            if pause:
                 logger.warning(
                     f"Subscription {sub.id} ({sub.name}) exceeded max errors ({max_errors}), stopping"
                 )
-            await self.db.update_subscription(sub)
+            await self.db.update_subscription_fetch_state(sub, pause_for_errors=pause)
             return 0
 
         # Success - reset error count
@@ -424,7 +478,13 @@ class RSSScheduler:
             sub.etag = res.etag
         if res.last_modified:
             sub.last_modified = res.last_modified
-        await self.db.update_subscription(sub)
+        await self.db.update_subscription_fetch_state(sub)
+
+        # A user may have edited or removed the subscription during the HTTP request.
+        current = await self.db.get_subscription(sub.id)
+        if current is None or current.url != sub.url:
+            return 0
+        sub = current
 
         # 新消息入库链路保持线性，顺序不要调换：
         #   1) content_to_remove 正则清洗
@@ -446,9 +506,24 @@ class RSSScheduler:
                     f"AI filter failed during fetch of subscription {sub.id} ({sub.name}): {exc}"
                 )
 
+        # 累计审核：满批或处于收尾状态的待审文章在这里放行；失败的保持隐藏，
+        # 由下一次抓取或积压恢复重试。
+        await self._run_batch_review(sub)
+
         # Deliver newly discovered articles + catch up on unpushed backlogs (<24h)
         await self.deliver_subscription_articles(sub, new_article_ids)
         return len(new_article_ids)
+
+    async def _run_batch_review(self, sub: RSSSubscription) -> List[int]:
+        if not sub.id:
+            return []
+        try:
+            return await self.batch_review.process_subscription(sub.id, should_stop=self._stopping)
+        except Exception as exc:
+            logger.warning(
+                "AI batch review failed for subscription %s (%s): %s", sub.id, sub.name, exc
+            )
+            return []
 
     def _prepare_fetched_articles(
         self, sub: RSSSubscription, articles: List[RSSArticle]
@@ -470,6 +545,8 @@ class RSSScheduler:
 
         prepared: List[RSSArticle] = []
         for art in articles:
+            if not art.title and not (sub.ai_filter_enabled and sub.ai_filter_batch_enabled):
+                art.title = "Untitled"
             if regex and art.content:
                 art.content = regex.sub("", art.content)
 
@@ -598,13 +675,11 @@ class RSSScheduler:
                     to_send.append(art)
                     continue
 
-                # 2. Existing backlog from database:
-                # Determine article timestamp (fetched_at or published_at)
-                ts = None
-                if art.fetched_at:
-                    ts = art.fetched_at if art.fetched_at.tzinfo else art.fetched_at.replace(tzinfo=timezone.utc)
-                elif art.published_at:
-                    ts = art.published_at if art.published_at.tzinfo else art.published_at.replace(tzinfo=timezone.utc)
+                ts = art.fetched_at or art.published_at
+                if art.ai_filter_batch_state == 2 and art.ai_filter_checked_at:
+                    ts = art.ai_filter_checked_at
+                if ts and not ts.tzinfo:
+                    ts = ts.replace(tzinfo=timezone.utc)
 
                 if ts and ts < cutoff_24h:
                     # Stale backlog older than 24 hours: mark as sent without sending to prevent spam
@@ -664,6 +739,10 @@ class RSSScheduler:
         ]
 
         for art in articles:
+            if art.ai_filter_batch_state == 2 and art.ai_filter_result:
+                if art.id:
+                    skipped_ids.append(art.id)
+                continue
             title = art.title or ""
             content = art.content or ""
             text = f"{title} {content}"
@@ -721,6 +800,8 @@ class RSSScheduler:
         time_key = sched_now.strftime("%Y-%m-%d-%H:%M")
 
         for group in groups:
+            if self._stopping():
+                return
             if not group.schedules:
                 continue
             for schedule in group.schedules:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .config import AIRSSConfig
 from .database import Database
 from .fetcher import RSSFetcher
+from .jobs import JobError, JobPending
 from .models import GLOBAL_CONFIGURABLE_FIELDS, RSSGroup, RSSSubscription, Subscriber
 from .scheduler import RSSScheduler
 
@@ -97,6 +98,10 @@ RSS_FETCH_SCHEMA = _schema(
             "type": "string",
             "description": "Optional RSSHub route path (e.g. '/bilibili/user/video/12345') to build signed URL.",
         },
+        "job_id": {
+            "type": "integer",
+            "description": "Check the status of an earlier AIRSS operation.",
+        },
     },
 )
 
@@ -131,6 +136,10 @@ RSS_DIGEST_SCHEMA = _schema(
             "type": "boolean",
             "description": "If true, distributes the digest to all subscribers of this group. Default false (preview only).",
         },
+        "job_id": {
+            "type": "integer",
+            "description": "Check the status of an earlier AIRSS operation.",
+        },
     },
 )
 
@@ -163,19 +172,33 @@ RSS_SUBSCRIBER_SCHEMA = _schema(
 # ==================== Tool Handlers ====================
 
 class AirssToolHandlers:
-    """Tool handlers bound to database, scheduler, fetcher and config."""
+    """Read local data and submit business operations to the profile worker."""
 
     def __init__(
         self,
         db: Database,
         scheduler: RSSScheduler,
         fetcher: RSSFetcher,
-        config: AIRSSConfig,
     ):
         self.db = db
-        self.scheduler = scheduler
+        self.jobs = scheduler.jobs
         self.fetcher = fetcher
-        self.config = config
+
+    async def _job_status(self, job_id: int) -> dict:
+        job = await asyncio.to_thread(self.jobs.get, int(job_id))
+        if job is None:
+            return {"success": False, "error": "AIRSS 任务不存在"}
+        if job["state"] in ("pending", "running"):
+            job["worker_active"] = await asyncio.to_thread(self.jobs.worker_active)
+        return {"success": True, "job_id": job_id, "job": job}
+
+    async def _request_job(self, kind: str, payload: dict, timeout: float = 120.0) -> dict:
+        try:
+            return await self.jobs.request(kind, payload, timeout=timeout)
+        except JobPending as exc:
+            return {"success": False, "pending": True, "job_id": exc.job_id, "error": str(exc)}
+        except JobError as exc:
+            return {"success": False, "error": str(exc)}
 
     async def handle_rss_subscription(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         kwargs = {**(args or {}), **kwargs}
@@ -196,6 +219,7 @@ class AirssToolHandlers:
                         "group_id": s.source_group_id,
                         "stop": s.stop,
                         "ai_summary_enabled": s.ai_summary_enabled,
+                        "ai_filter_batch_enabled": s.ai_filter_batch_enabled,
                         "error_count": s.error_count,
                         "last_fetch": s.last_fetch.isoformat() if s.last_fetch else None,
                     }
@@ -221,6 +245,7 @@ class AirssToolHandlers:
                     "black_keyword": sub.black_keyword,
                     "ai_summary_enabled": sub.ai_summary_enabled,
                     "ai_filter_enabled": sub.ai_filter_enabled,
+                    "ai_filter_batch_enabled": sub.ai_filter_batch_enabled,
                     "ai_filter_prompt": sub.ai_filter_prompt or "",
                     "ai_filter_ref_count": sub.ai_filter_ref_count,
                     "enable_proxy": sub.enable_proxy,
@@ -259,20 +284,22 @@ class AirssToolHandlers:
                 return {"success": False, "error": "subscription_id is required for set_config"}
             key = kwargs.get("key")
             value = kwargs.get("value")
-            if not key:
-                return {"success": False, "error": "key is required for set_config"}
+            if key not in GLOBAL_CONFIGURABLE_FIELDS:
+                return {"success": False, "error": "Unknown subscription configuration key"}
 
             # Cast value appropriately
-            if key in ["stop", "ai_summary_enabled", "ai_filter_enabled", "enable_proxy"]:
-                val_bool = str(value).lower() in ("true", "1", "yes", "on")
-                await self.db.update_subscription_global_config(sub_id, key, val_bool)
+            if key in ["stop", "ai_summary_enabled", "ai_filter_enabled", "ai_filter_batch_enabled", "enable_proxy"]:
+                value = str(value).lower() in ("true", "1", "yes", "on")
             elif key in ["interval", "source_group_id", "max_image_number", "ai_filter_ref_count"]:
-                val_int = int(value) if value is not None else 0
-                await self.db.update_subscription_global_config(sub_id, key, val_int)
+                value = int(value) if value is not None else 0
             else:
-                await self.db.update_subscription_global_config(sub_id, key, str(value))
+                value = str(value)
+            try:
+                await self.db.update_subscription_global_config(sub_id, key, value)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
 
-            return {"success": True, "message": f"Updated subscription {sub_id} {key}={value}"}
+            return {"success": True, "message": f"Updated subscription {sub_id} {key}"}
 
         return {"success": False, "error": f"Unknown action {action}"}
 
@@ -371,6 +398,8 @@ class AirssToolHandlers:
 
     async def handle_rss_fetch(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         kwargs = {**(args or {}), **kwargs}
+        if kwargs.get("job_id") is not None:
+            return await self._job_status(kwargs["job_id"])
         rsshub_path = kwargs.get("rsshub_path")
         if rsshub_path:
             signed_url = self.fetcher.build_rsshub_url(rsshub_path)
@@ -381,30 +410,7 @@ class AirssToolHandlers:
             sub = await self.db.get_subscription(sub_id)
             if not sub:
                 return {"success": False, "error": f"Subscription {sub_id} not found"}
-            new_count = await self.scheduler.fetch_subscription(sub)
-            return {
-                "success": True,
-                "subscription_id": sub_id,
-                "name": sub.name,
-                "new_articles_count": new_count,
-            }
-
-        # Fetch all subscriptions
-        subs = await self.db.get_all_subscriptions()
-        total_new = 0
-        details = []
-        for s in subs:
-            if s.stop:
-                continue
-            count = await self.scheduler.fetch_subscription(s)
-            total_new += count
-            details.append({"id": s.id, "name": s.name, "new_articles": count})
-
-        return {
-            "success": True,
-            "total_new_articles": total_new,
-            "subscriptions": details,
-        }
+        return await self._request_job("fetch", {"subscription_id": sub_id})
 
     async def handle_rss_articles(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         kwargs = {**(args or {}), **kwargs}
@@ -437,6 +443,8 @@ class AirssToolHandlers:
 
     async def handle_rss_digest(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         kwargs = {**(args or {}), **kwargs}
+        if kwargs.get("job_id") is not None:
+            return await self._job_status(kwargs["job_id"])
         group_id = kwargs.get("group_id", 1)
         send = kwargs.get("send", False)
 
@@ -444,40 +452,7 @@ class AirssToolHandlers:
         if not group:
             return {"success": False, "error": f"Group {group_id} not found"}
 
-        if send:
-            recipient_count = await self.scheduler.run_group_digest(group_id)
-            return {
-                "success": True,
-                "message": f"Digest generated and sent to {recipient_count} recipients for group '{group.name}'",
-                "recipients": recipient_count,
-            }
-
-        # Preview mode：只算启用了总结的订阅（与定时总结的收集口径一致）
-        subs = await self.db.get_subscriptions_by_group(group_id)
-        enabled_subs = [s for s in subs if s.ai_summary_enabled]
-        if subs and not enabled_subs:
-            return {
-                "success": True,
-                "digest": "该分组下没有启用 AI 总结的订阅，请先在展板「订阅源」里为订阅打开总结开关。",
-            }
-        all_articles = []
-        for s in enabled_subs:
-            if s.id:
-                arts = await self.db.get_recent_articles(subscription_id=s.id, limit=10)
-                all_articles.extend(arts)
-
-        if not all_articles:
-            return {"success": True, "digest": "该分组下暂无可用于生成摘要的文章。"}
-
-        digest_text, count = await self.scheduler.digest_service.generate_digest(
-            all_articles, group_id=group_id
-        )
-        return {
-            "success": True,
-            "group_name": group.name,
-            "article_count": count,
-            "digest": digest_text,
-        }
+        return await self._request_job("digest", {"group_id": group_id, "send": bool(send)}, timeout=300.0)
 
     async def handle_rss_subscriber(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         kwargs = {**(args or {}), **kwargs}
@@ -550,10 +525,9 @@ def register_all_tools(
     db: Database,
     scheduler: RSSScheduler,
     fetcher: RSSFetcher,
-    config: AIRSSConfig,
 ) -> None:
     """Register all 6 tools into Hermes Agent."""
-    handlers = AirssToolHandlers(db, scheduler, fetcher, config)
+    handlers = AirssToolHandlers(db, scheduler, fetcher)
 
     tools = [
         ("rss_subscription", RSS_SUBSCRIPTION_SCHEMA, handlers.handle_rss_subscription, "📡"),
@@ -566,7 +540,11 @@ def register_all_tools(
 
     def _wrap(fn):
         async def _wrapped(*args, **kwargs):
-            res = await fn(*args, **kwargs)
+            try:
+                res = await fn(*args, **kwargs)
+            except Exception as exc:
+                logger.warning("AIRSS tool failed: %s", type(exc).__name__)
+                res = {"success": False, "error": f"AIRSS 操作失败（{type(exc).__name__}）"}
             return json.dumps(res, ensure_ascii=False) if isinstance(res, (dict, list)) else str(res)
         return _wrapped
 

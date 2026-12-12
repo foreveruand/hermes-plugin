@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+from html import escape as _html_escape, unescape as _html_unescape
 from html.parser import HTMLParser
+from typing import Optional
 from urllib.parse import SplitResult, parse_qs, urljoin, urlsplit
 
 
@@ -158,3 +161,147 @@ def provider_video(parts: SplitResult | None) -> tuple[str | None, str | None]:
         if _on_domain(host, domain) and (match := re.fullmatch(pattern, path)):
             return template.format(match[1]), None
     return None, None
+
+
+def _clean_image_url(value) -> str:
+    """老库里可能存着 HTML 实体（&amp; → &），读取时统一还原。
+
+    相对地址无法判断基准，直接丢弃；视频文件由 media 模块过滤。
+    """
+    return image_or_player_url(_html_unescape(str(value or ""))) or ""
+
+
+def content_cover(raw) -> Optional[str]:
+    """文章正文里的第一张图；视频条目退回 <video poster>。"""
+    images = content_images(str(raw or ""), limit=1)
+    return images[0] if images else None
+
+
+def parse_image_urls(raw) -> list:
+    """image_urls 的实际存储格式以 airss/database.py 为准：'|||'.join(...)。
+
+    同时兼容 JSON 数组字符串与单个裸 URL；读取时统一还原 HTML 实体，
+    这样老库里带 `&amp;` 的记录也能正常显示。
+    """
+    if not raw:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    values = []
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+            if isinstance(data, list):
+                values = [str(u) for u in data if u]
+        except Exception:
+            pass
+    if not values:
+        values = text.split("|||")
+    urls = []
+    for value in values:
+        url = _clean_image_url(value)
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def video_media(link: str):
+    """已知视频站的 (播放器地址, 缩略图)；不是视频页时返回 (None, None)。"""
+    return provider_video(http_parts(link))
+
+
+def http_url(value: str) -> bool:
+    return http_parts(value or "") is not None
+
+
+# ---------------------------------------------------------------------------
+# 正文 HTML 清洗（只用标准库）：去掉危险标签及其内容、on* 属性、javascript: 链接
+# ---------------------------------------------------------------------------
+
+_DROP_WITH_CONTENT = {"script", "iframe", "style", "object", "form"}
+_DROP_TAG_ONLY = {"embed", "link", "meta", "base"}
+_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+_URL_ATTRS = {"href", "src", "xlink:href", "action", "formaction"}
+
+
+class _Sanitizer(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: list = []
+        self._skip = 0  # 位于被删标签（含内容）内部的深度
+
+    def _clean_attrs(self, attrs) -> list:
+        cleaned = []
+        for name, value in attrs:
+            lname = (name or "").lower()
+            if lname.startswith("on"):
+                continue
+            if value is not None and lname in _URL_ATTRS:
+                v = value.strip().lower()
+                if v.startswith("javascript:") or v.startswith("vbscript:"):
+                    continue
+            cleaned.append((lname, value))
+        return cleaned
+
+    @staticmethod
+    def _render_attrs(attrs) -> str:
+        parts = []
+        for name, value in attrs:
+            if value is None:
+                parts.append(" " + name)
+            else:
+                parts.append(' %s="%s"' % (name, _html_escape(value, quote=True)))
+        return "".join(parts)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self._skip:
+            if tag in _DROP_WITH_CONTENT:
+                self._skip += 1
+            return
+        if tag in _DROP_WITH_CONTENT:
+            self._skip = 1
+            return
+        if tag in _DROP_TAG_ONLY:
+            return
+        self._out.append("<" + tag + self._render_attrs(self._clean_attrs(attrs)) + ">")
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        if self._skip or tag in _DROP_WITH_CONTENT or tag in _DROP_TAG_ONLY:
+            return
+        self._out.append("<" + tag + self._render_attrs(self._clean_attrs(attrs)) + ">")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self._skip:
+            if tag in _DROP_WITH_CONTENT:
+                self._skip -= 1
+            return
+        if tag in _DROP_WITH_CONTENT or tag in _DROP_TAG_ONLY or tag in _VOID_TAGS:
+            return
+        self._out.append("</" + tag + ">")
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        self._out.append(_html_escape(data, quote=False))
+
+    def result(self) -> str:
+        return "".join(self._out)
+
+
+def sanitize_html(raw) -> str:
+    if not raw:
+        return ""
+    parser = _Sanitizer()
+    try:
+        parser.feed(str(raw))
+        parser.close()
+    except Exception:
+        return _html_escape(str(raw), quote=False)
+    return parser.result()

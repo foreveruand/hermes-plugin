@@ -13,10 +13,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -27,6 +29,8 @@ from .config import AIRSSConfig
 from .database import Database
 from .jev import resolve_jev_settings
 from .models import RSSArticle
+from .process_lock import ProcessLock
+from .schema import batch_size
 
 logger = logging.getLogger("airss")
 
@@ -175,6 +179,11 @@ class AIFilterService:
             return ""
         return str(value or "").strip()
 
+    async def effective_batch_size(self) -> int:
+        # An explicit 0 on the board means unlimited, not a missing override.
+        raw = await self._board_setting("ai_filter_batch_size")
+        return batch_size(raw or self.config.ai_config.get("ai_filter_batch_size"))
+
     async def _effective_settings(self) -> Dict[str, Any]:
         ai = self.config.ai_config
 
@@ -200,24 +209,13 @@ class AIFilterService:
         if ref_count <= 0:
             ref_count = 50
 
-        batch_size = 0
-        raw_batch = await self._board_setting("ai_filter_batch_size")
-        for candidate in (raw_batch, ai.get("ai_filter_batch_size")):
-            try:
-                batch_size = int(candidate) if candidate not in (None, "") else 0
-            except (TypeError, ValueError):
-                batch_size = 0
-            if batch_size > 0:
-                break
-        batch_size = max(0, min(batch_size, 500))
-
         return {
             "model_type": model_type,
             "model": model,
             "base_url": route["base_url"],
             "prompt": prompt,
             "ref_count": ref_count,
-            "batch_size": batch_size,
+            "batch_size": await self.effective_batch_size(),
         }
 
     # ------------------------------------------------------------------
@@ -226,7 +224,7 @@ class AIFilterService:
 
     @staticmethod
     def parse_generative_duplicate_results(
-        text: str, article_ids: Set[int]
+        text: str, article_ids: Set[int], *, strict: bool = False
     ) -> Optional[Dict[int, bool]]:
         normalized = (text or "").strip()
         if normalized.startswith("```"):
@@ -248,12 +246,15 @@ class AIFilterService:
             article_id = item.get("id")
             duplicate = item.get("duplicate")
             if (
-                not isinstance(article_id, int)
+                type(article_id) is not int
                 or article_id not in article_ids
                 or not isinstance(duplicate, bool)
+                or (strict and article_id in results)
             ):
                 return None
             results[article_id] = duplicate
+        if strict and set(results) != article_ids:
+            return None
         return results
 
     @staticmethod
@@ -277,6 +278,7 @@ class AIFilterService:
         base_url_override: str = "",
         filter_prompt: str = "",
         log_meta: Optional[Dict[str, Any]] = None,
+        strict: bool = False,
     ) -> Dict[int, bool]:
         started = time.monotonic()
         ai_config = self.config.ai_config
@@ -379,12 +381,19 @@ class AIFilterService:
             )
             raise ValueError("Decision model response is missing answers")
 
+        if strict and answers.keys() != questions.keys():
+            raise ValueError("Decision model response did not answer each article exactly once")
+
         results: Dict[int, bool] = {}
         for article in ordered_articles:
             article_id = article["id"]
             answer = answers.get(f"q_{article_id}")
             noul = answer.get("noul") if isinstance(answer, dict) else None
-            if not isinstance(noul, (int, float)) or isinstance(noul, bool):
+            if (
+                not isinstance(noul, (int, float))
+                or isinstance(noul, bool)
+                or (strict and not 0 <= noul <= 1)
+            ):
                 raise ValueError("Decision model response is missing valid per-article answers")
             results[article_id] = float(noul) >= threshold
 
@@ -408,7 +417,7 @@ class AIFilterService:
     # ------------------------------------------------------------------
 
     async def _call_generative(
-        self, prompt: str, system_prompt: str
+        self, prompt: str, system_prompt: str, article_count: int
     ) -> tuple[str, str, str]:
         """返回 (文本, 实际 provider, 实际 model) 供日志记录。"""
         if self.llm_facade and hasattr(self.llm_facade, "acomplete"):
@@ -418,7 +427,8 @@ class AIFilterService:
             messages.append({"role": "user", "content": prompt})
             call_kwargs: Dict[str, Any] = {
                 "messages": messages,
-                "max_tokens": 2048,
+                # A strict response must fit one JSON object per article, even at N=500.
+                "max_tokens": max(2048, article_count * 24),
             }
             if self.aux_task:
                 # 模型、provider、思考等级与超时统一由 auxiliary.<task> 决定。
@@ -471,30 +481,59 @@ class AIFilterService:
         subscription_prompt: Optional[str] = None,
         ref_count: Optional[int] = None,
         subscription_id: Optional[int] = None,
-    ) -> Set[int]:
-        articles_by_id = {
-            article.id: article
-            for article in articles
-            if article.id is not None and (article.title or "").strip()
-        }
-        if not articles_by_id:
-            return set()
+        *,
+        strict: bool = False,
+        return_processed_ids: bool = False,
+    ) -> Set[int] | tuple[Set[int], List[int]]:
+        """Filter articles under a per-database cross-process lock.
 
-        cached_results = await self.db.get_article_ai_filter_results(list(articles_by_id))
-        pending_articles = [
-            article for aid, article in articles_by_id.items() if aid not in cached_results
-        ]
-        if not pending_articles:
-            return {aid for aid, is_dup in cached_results.items() if is_dup}
+        Strict mode is reserved for batch review: it rejects incomplete model
+        answers, never fails open, and releases pending rows atomically with their
+        persisted result. Ordinary callers retain their historical fail-open path.
+        """
+        by_id = {a.id: a for a in articles if a.id is not None and (a.title or "").strip()}
+        async with self._process_lock():
+            cache = await self.db.get_filter_cache(list(by_id), pending=strict)
+            unchecked = [a for aid, a in by_id.items() if aid in cache and cache[aid] is None]
+            results = {}
+            if unchecked:
+                results = await self._evaluate(
+                    unchecked, list(cache), group_id, subscription_prompt, ref_count,
+                    self._resolve_subscription_scope(subscription_id, articles), strict,
+                )
+            cache.update(results)
+            # Never rewrite cached rows: their timestamp is also the release time.
+            released = await self.db.set_article_ai_filter_results(
+                cache if strict else results, release_pending=strict
+            )
+            duplicates = {aid for aid, duplicate in cache.items() if duplicate}
+            return (duplicates, released) if return_processed_ids else duplicates
 
+    @asynccontextmanager
+    async def _process_lock(self):
+        path = self.db.db_path.resolve()
+        lock = ProcessLock(path.with_name(path.name + ".ai-filter.lock"))
+        # try_acquire uses nonblocking OS locks. There is no suspension point
+        # between taking the lock and installing its cancellation cleanup.
+        while not lock.try_acquire():
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    async def _evaluate(
+        self,
+        pending_articles: List[RSSArticle],
+        exclude_ids: List[int],
+        group_id: Optional[int],
+        subscription_prompt: Optional[str],
+        ref_count: Optional[int],
+        scope_subscription_id: int,
+        strict: bool,
+    ) -> Dict[int, bool]:
         settings = await self._effective_settings()
         limit = int(ref_count or 0) or settings["ref_count"]
-
-        pending_ids = set(articles_by_id) - set(cached_results)
-        exclude_ids = list(articles_by_id)
-        scope_subscription_id = self._resolve_subscription_scope(
-            subscription_id, list(articles_by_id.values())
-        )
         if scope_subscription_id:
             # 参考文章只取同一订阅源；跨订阅源的重复由入库判重（dedupe.py）负责。
             candidates = await self.db.get_subscription_ai_filter_candidates(
@@ -508,10 +547,6 @@ class AIFilterService:
             pending_articles
         )
         results: Dict[int, bool] = {aid: True for aid in exact_duplicate_ids}
-        if not model_pending:
-            await self.db.set_article_ai_filter_results(results)
-            cached_results.update(results)
-            return {aid for aid, is_dup in cached_results.items() if is_dup}
 
         sub_prompt = (subscription_prompt or "").strip()
         # 没有参考文章时，只有一篇待判断文章就没有可比较对象；但只要配置了
@@ -521,15 +556,11 @@ class AIFilterService:
             and len(model_pending) <= 1
             and not sub_prompt
             and not settings["prompt"]
+            and not strict
         ):
             results.update({article.id: False for article in model_pending})
-            await self.db.set_article_ai_filter_results(results)
-            cached_results.update(results)
-            return {aid for aid, is_dup in cached_results.items() if is_dup}
+            return results
 
-        current_payload = [
-            {"id": a.id, "title": (a.title or "").strip()} for a in model_pending
-        ]
         candidate_payload = [{"id": cid, "title": ctitle} for cid, ctitle in candidates]
 
         # 过滤提示词：全局默认 + 全局自定义（订阅源个性化在下面按批追加）。
@@ -544,7 +575,7 @@ class AIFilterService:
         jev_filter_prompt = "\n\n".join(jev_filter_parts)
 
         # 待判断文章按批切分：批内文章按顺序互相比较，后面的重复由后面那篇负责。
-        batch_size = int(settings["batch_size"] or 0)
+        batch_size = 0 if strict else settings["batch_size"]
         if batch_size > 0:
             chunks = [
                 model_pending[i : i + batch_size]
@@ -573,6 +604,7 @@ class AIFilterService:
                         base_url_override=settings.get("base_url", ""),
                         filter_prompt=jev_filter_prompt,
                         log_meta=log_meta,
+                        strict=strict,
                     )
                 else:
                     prompt_parts = [global_prompt]
@@ -594,10 +626,10 @@ class AIFilterService:
                     actual_provider, actual_model = "", ""
                     try:
                         raw_response, actual_provider, actual_model = await self._call_generative(
-                            prompt, system_prompt
+                            prompt, system_prompt, len(chunk_ids)
                         )
                         parsed = self.parse_generative_duplicate_results(
-                            raw_response, chunk_ids
+                            raw_response, chunk_ids, strict=strict
                         )
                         if parsed is None:
                             raise ValueError("AI duplicate filter returned invalid output")
@@ -632,15 +664,12 @@ class AIFilterService:
                         raise
             except Exception as exc:
                 logger.warning(f"AI duplicate filter failed for articles {chunk_ids}: {exc}")
+                if strict:
+                    raise
                 # Fail open: default to False
                 chunk_results = {aid: False for aid in chunk_ids}
 
-            for aid in chunk_ids:
-                results[aid] = bool(chunk_results.get(aid, False))
-
-        # Ensure all pending articles have an entry
-        results = {aid: results.get(aid, False) for aid in pending_ids}
-        await self.db.set_article_ai_filter_results(results)
-        cached_results.update(results)
-
-        return {aid for aid, is_dup in cached_results.items() if is_dup}
+            if strict and chunk_results.keys() != chunk_ids:
+                raise ValueError("AI duplicate filter did not answer every article")
+            results.update({aid: chunk_results.get(aid, False) for aid in chunk_ids})
+        return results

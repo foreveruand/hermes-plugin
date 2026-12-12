@@ -11,7 +11,7 @@ from typing import Any, Callable, List, Optional, Tuple
 from .ailog import log_ai_request
 from .config import AIRSSConfig
 from .database import Database
-from .models import RSSArticle, RSSGroup
+from .models import RSSArticle
 
 logger = logging.getLogger("airss")
 
@@ -339,15 +339,6 @@ class DigestService:
             )
             return text, finish
         if self.llm_facade and hasattr(self.llm_facade, "acomplete"):
-            try:
-                from agent.secret_scope import _SECRET_SCOPE, set_secret_scope, build_profile_secret_scope
-                if not _SECRET_SCOPE.get():
-                    from hermes_constants import get_hermes_home
-                    phome = get_hermes_home()
-                    set_secret_scope(build_profile_secret_scope(phome), profile_home=str(phome))
-            except Exception:
-                pass
-
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})

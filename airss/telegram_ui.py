@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from .database import Database
-from .models import CONFIG_NUMBER_MAP
+from .jobs import JobError
 from .scheduler import RSSScheduler
 
 logger = logging.getLogger("airss")
@@ -41,7 +41,8 @@ def wire_telegram_handlers(
         return
 
     try:
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, Update
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+        from telegram.constants import ParseMode
         from telegram.ext import CallbackQueryHandler, ContextTypes
 
         async def _callback_handler(
@@ -76,12 +77,15 @@ def wire_telegram_handlers(
                     reply_markup=reply_markup,
                 )
 
-            elif action == "sub":
+            elif action in ("sub", "toggle"):
                 sub_id = int(data[2])
                 sub = await db.get_subscription(sub_id)
                 if not sub:
                     await query.edit_message_text("⚠️ 订阅不存在")
                     return
+                if action == "toggle" and data[3:] == ["stop"]:
+                    sub.stop = not sub.stop
+                    await db.update_subscription_global_config(sub_id, "stop", sub.stop)
 
                 text = _sub_detail_text(sub)
                 toggle_btn_text = "▶️ 恢复抓取" if sub.stop else "⏸️ 暂停抓取"
@@ -103,38 +107,16 @@ def wire_telegram_handlers(
                     reply_markup=InlineKeyboardMarkup(buttons),
                 )
 
-            elif action == "toggle":
-                sub_id = int(data[2])
-                field = data[3]
-                sub = await db.get_subscription(sub_id)
-                if sub and field == "stop":
-                    sub.stop = not sub.stop
-                    await db.update_subscription(sub)
-                    text = _sub_detail_text(sub)
-                    toggle_btn_text = "▶️ 恢复抓取" if sub.stop else "⏸️ 暂停抓取"
-                    buttons = [
-                        [
-                            InlineKeyboardButton(
-                                toggle_btn_text,
-                                callback_data=f"airss:toggle:{sub.id}:stop",
-                            ),
-                            InlineKeyboardButton(
-                                "🔄 立即抓取", callback_data=f"airss:fetch:{sub.id}"
-                            ),
-                        ],
-                        [InlineKeyboardButton("🔙 返回列表", callback_data="airss:list")],
-                    ]
-                    await query.edit_message_text(
-                        text,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=InlineKeyboardMarkup(buttons),
-                    )
-
             elif action == "fetch":
                 sub_id = int(data[2])
                 sub = await db.get_subscription(sub_id)
                 if sub:
-                    new_count = await scheduler.fetch_subscription(sub)
+                    try:
+                        result = await scheduler.jobs.request("fetch", {"subscription_id": sub_id})
+                    except JobError as exc:
+                        await query.edit_message_text(f"⚠️ 抓取任务未完成：{_esc(exc)}", parse_mode=ParseMode.HTML)
+                        return
+                    new_count = result["new_articles_count"]
                     await query.edit_message_text(
                         f"✅ 已触发抓取 <code>ID {_esc(sub.id)}</code> "
                         f"<b>{_esc(sub.name)}</b>，发现 {_esc(new_count)} 篇新文章。",

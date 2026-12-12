@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from plugins.airss import reader
+
 
 def _load_api(hermes_home: Path):
     fastapi = types.ModuleType("fastapi")
@@ -44,6 +46,7 @@ def _load_api(hermes_home: Path):
     fastapi.APIRouter = APIRouter
     fastapi.Body = lambda *_a, **_k: None
     fastapi.HTTPException = HTTPException
+    previous_fastapi = sys.modules.get("fastapi")
     sys.modules["fastapi"] = fastapi
 
     import os
@@ -59,6 +62,10 @@ def _load_api(hermes_home: Path):
         spec.loader.exec_module(module)
         return module
     finally:
+        if previous_fastapi is None:
+            sys.modules.pop("fastapi", None)
+        else:
+            sys.modules["fastapi"] = previous_fastapi
         if old is None:
             os.environ.pop("HERMES_HOME", None)
         else:
@@ -253,6 +260,112 @@ def test_subscription_crud(api, tmp_path):
 
     deleted = api.board_delete_subscription(new_id)
     assert deleted["ok"] is True
+
+
+def test_ai_filter_batch_mode_roundtrip_and_drain_cutoffs(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.create_subscription(
+            {
+                "url": "https://example.com/batch-invalid.xml",
+                "name": "Batch invalid",
+                "ai_filter_enabled": True,
+                "ai_filter_batch_enabled": True,
+            }
+        )
+    assert exc.value.status_code == 400
+
+    api.board_set_ai_filter_settings({"batch_size": 4, "ref_count": 8, "prompt": "Example rule"})
+    created = api.create_subscription(
+        {
+            "url": "https://example.com/batch.xml",
+            "name": "Batch feed",
+            "ai_filter_enabled": True,
+            "ai_filter_batch_enabled": True,
+        }
+    )
+    sub = created["subscription"]
+    sub_id = created["id"]
+    assert sub["ai_filter_enabled"] is True
+    assert sub["ai_filter_batch_enabled"] is True
+    assert sub["ai_filter_batch_pending_count"] == 0
+
+    conn = sqlite3.connect(db)
+    cur = conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
+        "VALUES (?, 'pending one', 1)",
+        (sub_id,),
+    )
+    first_pending = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    disabled = api.update_subscription(sub_id, {"ai_filter_enabled": False})
+    assert disabled["subscription"]["ai_filter_enabled"] is False
+    assert disabled["subscription"]["ai_filter_batch_enabled"] is True
+    assert disabled["subscription"]["ai_filter_batch_pending_count"] == 1
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
+        "FROM subscriptions WHERE id = ?",
+        (sub_id,),
+    ).fetchone() == (first_pending, 4)
+    conn.close()
+
+    # Reactivation leaves the previous drain boundary intact.
+    api.update_subscription(sub_id, {"ai_filter_enabled": True})
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT ai_filter_drain_through_id FROM subscriptions WHERE id = ?", (sub_id,)
+    ).fetchone()[0] == first_pending
+    second = conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
+        "VALUES (?, 'pending two', 1)",
+        (sub_id,),
+    ).lastrowid
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_ai_filter_settings({"batch_size": 0})
+    assert exc.value.status_code == 400
+    assert api.board_settings()["ai_filter"]["batch_size"] == 4
+    saved = api.board_set_ai_filter_settings({"batch_size": 2})
+    assert saved["ai_filter"] == {"batch_size": 2, "ref_count": 8, "prompt": "Example rule"}
+
+    # A second shutdown captures a separate range with its own batch size.
+    api.update_subscription(sub_id, {"ai_filter_batch_enabled": False})
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
+        "FROM subscriptions WHERE id = ?",
+        (sub_id,),
+    ).fetchone() == (second, 2)
+    assert conn.execute(
+        "SELECT through_id, batch_size FROM ai_filter_previous_drains WHERE subscription_id = ?",
+        (sub_id,),
+    ).fetchall() == [(first_pending, 4)]
+    third = conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
+        "VALUES (?, 'post-cutoff', 1)",
+        (sub_id,),
+    ).lastrowid
+    conn.commit()
+    conn.close()
+
+    # A later global setting change cannot erase or widen the captured drain.
+    api.board_set_ai_filter_settings({"batch_size": 0})
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
+        "FROM subscriptions WHERE id = ?",
+        (sub_id,),
+    ).fetchone() == (second, 2)
+    conn.close()
+    assert third > second
 
 
 def test_group_crud_and_delete_guard(api, tmp_path):
@@ -542,6 +655,21 @@ class _FakeLlm:
         return types.SimpleNamespace(text=self.text)
 
 
+class _FakeJobQueue:
+    def __init__(self):
+        self.submitted = []
+        self.jobs = {}
+
+    def submit(self, kind, payload):
+        job_id = len(self.submitted) + 1
+        self.submitted.append((kind, payload))
+        self.jobs[job_id] = {"state": "pending", "result": None, "error": None}
+        return job_id
+
+    def get(self, job_id):
+        return self.jobs.get(job_id)
+
+
 def test_schema_creates_reader_tables(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
@@ -556,10 +684,17 @@ def test_schema_creates_reader_tables(api, tmp_path):
         )
     }
     cols = {r[1] for r in conn.execute("PRAGMA table_info(subscriptions)")}
+    article_cols = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
     cover_cols = {r[1] for r in conn.execute("PRAGMA table_info(article_covers)")}
     conn.close()
     assert {"article_notes", "translate_config", "article_translations", "article_covers"} <= names
     assert "visible_in_panel" in cols
+    assert {
+        "ai_filter_batch_enabled",
+        "ai_filter_drain_through_id",
+        "ai_filter_drain_batch_size",
+    } <= cols
+    assert "ai_filter_batch_state" in article_cols
     assert "embed_url" in cover_cols
 
 
@@ -598,6 +733,7 @@ def test_full_content_returns_sanitized_existing_content(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
+    api._connect().close()
     conn = sqlite3.connect(db)
     conn.execute(
         "UPDATE articles SET content = ? WHERE id = 1",
@@ -782,29 +918,19 @@ def test_board_manual_fetch_request_and_status(api, tmp_path):
     assert pending["pending"] is True
     assert pending["requested_at"] == first["requested_at"]
 
-    # 模拟 gateway 取走请求并写回结果
-    conn = sqlite3.connect(db)
-    conn.execute("DELETE FROM board_config WHERE key = 'manual_fetch_request'")
-    conn.execute(
-        "INSERT INTO board_config (key, value) VALUES ('manual_fetch_status', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (
-            json.dumps(
-                {
-                    "state": "done",
-                    "requested_at": first["requested_at"],
-                    "new_articles": 3,
-                }
-            ),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    queue = api._job_queue()
+    assert queue.claim()["id"] == first["job_id"] == second["job_id"]
+    assert api.board_fetch_status()["state"] == "running"
+    assert api.board_fetch_now()["job_id"] == first["job_id"]
+    assert queue.submit("fetch", {"subscription_id": None}) == first["job_id"]
+    queue.finish(first["job_id"], {"total_new_articles": 3})
 
     done = api.board_fetch_status()
     assert done["state"] == "done"
     assert done["pending"] is False
     assert done["new_articles"] == 3
+    assert api.board_fetch_now()["job_id"] != first["job_id"]
+    assert api.board_job_status(first["job_id"])["result"]["total_new_articles"] == 3
 
 
 def test_subscription_visibility_filters_board_and_list(api, tmp_path):
@@ -832,7 +958,7 @@ def test_subscription_visibility_filters_board_and_list(api, tmp_path):
     assert exc.value.status_code == 400
 
 
-def test_translate_article_uses_cache_and_sanitizes(api, tmp_path):
+def test_translate_article_uses_cache_and_sanitizes(api, tmp_path, monkeypatch):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
@@ -847,9 +973,16 @@ def test_translate_article_uses_cache_and_sanitizes(api, tmp_path):
     fake = _FakeLlm(
         '{"title": "译文标题", "content": "<p>你好</p><script>bad()</script>"}'
     )
-    api.set_llm_client(fake)
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
 
-    first = api.translate_article(2, {"target_language": "zh-CN"})
+    pending = api.translate_article(2, {"target_language": "zh-CN"})
+    assert pending == {"pending": True, "job_id": 1}
+    assert jobs.submitted == [
+        ("translate", {"article_id": 2, "target_language": "zh-CN", "force": False})
+    ]
+    assert not fake.calls
+    first = reader.run_translate_task(db, jobs.submitted[0][1], fake)
     assert first["translated_title"] == "译文标题"
     assert "你好" in first["translated_content"]
     assert "script" not in first["translated_content"].lower()
@@ -867,7 +1000,9 @@ def test_translate_article_uses_cache_and_sanitizes(api, tmp_path):
     api.board_set_translate_settings(
         {"target_language": "zh-CN", "auto_translate": False, "model": "gpt-4.1-mini"}
     )
-    api.translate_article(2, {"target_language": "zh-CN", "force": True})
+    forced = api.translate_article(2, {"target_language": "zh-CN", "force": True})
+    assert forced == {"pending": True, "job_id": 2}
+    reader.run_translate_task(db, jobs.submitted[-1][1], fake)
     assert len(fake.calls) == 2
     assert fake.kwargs_seen[-1]["model"] == "gpt-4.1-mini"
 
@@ -876,15 +1011,19 @@ def test_translate_article_uses_cache_and_sanitizes(api, tmp_path):
     assert exc.value.status_code == 400
 
 
-def test_translate_article_without_llm_returns_503(api, tmp_path):
+def test_translate_article_without_llm_fails_in_worker(api, tmp_path, monkeypatch):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
-    api.set_llm_client(None)
 
-    with pytest.raises(api.HTTPException) as exc:
-        api.translate_article(2, {"target_language": "zh-CN"})
-    assert exc.value.status_code == 503
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    assert api.translate_article(2, {"target_language": "zh-CN"}) == {
+        "pending": True,
+        "job_id": 1,
+    }
+    with pytest.raises(reader.TranslationError, match="unavailable"):
+        reader.run_translate_task(db, jobs.submitted[0][1], None)
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +1034,14 @@ def test_add_subscriber_backfills_existing_articles(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
+    api._connect().close()
+    conn = sqlite3.connect(db)
+    pending_id = conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
+        "VALUES (2, 'pending article', 1)"
+    ).lastrowid
+    conn.commit()
+    conn.close()
 
     result = api.add_subscriber(2, {"umo": "telegram:300"})
     assert result["ok"] is True
@@ -910,6 +1057,7 @@ def test_add_subscriber_backfills_existing_articles(api, tmp_path):
     ).fetchall()
     conn.close()
     assert [r[0] for r in rows] == [1, 2]
+    assert pending_id not in [r[0] for r in rows]
     assert api.list_subscribers(2)["subscribers"][0]["umo"] == "telegram:300"
 
     with pytest.raises(api.HTTPException) as exc:
@@ -1092,8 +1240,12 @@ def test_pornhub_cover_and_embed(api, tmp_path, monkeypatch):
         calls.append(link)
         return "https://cdn.example.com/thumb.jpg", None
 
-    monkeypatch.setattr(api, "_fetch_page_meta", fake_meta)
-    first = api.board_item_cover(video_id)
+    monkeypatch.setattr(reader, "_fetch_page_meta", fake_meta)
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    assert api.board_item_cover(video_id) == {"pending": True, "job_id": 1}
+    assert jobs.submitted == [("cover", {"article_id": video_id})]
+    first = reader.run_cover_task(db, video_id)
     assert first == {
         "ok": True,
         "image_url": "https://cdn.example.com/thumb.jpg",
@@ -1120,11 +1272,14 @@ def test_generic_link_meta_cover_and_embed(api, tmp_path, monkeypatch):
     assert item["video_embed"] is None
 
     monkeypatch.setattr(
-        api,
+        reader,
         "_fetch_page_meta",
         lambda link: ("https://cdn.example.com/cover.jpg", "https://player.example.com/embed/abc123"),
     )
-    result = api.board_item_cover(video_id)
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    assert api.board_item_cover(video_id) == {"pending": True, "job_id": 1}
+    result = reader.run_cover_task(db, video_id)
     assert result == {
         "ok": True,
         "image_url": "https://cdn.example.com/cover.jpg",
@@ -1149,8 +1304,11 @@ def test_link_meta_failure_is_cached(api, tmp_path, monkeypatch):
         calls.append(link)
         return None, None
 
-    monkeypatch.setattr(api, "_fetch_page_meta", fake_meta)
-    assert api.board_item_cover(other_id) == {
+    monkeypatch.setattr(reader, "_fetch_page_meta", fake_meta)
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    assert api.board_item_cover(other_id) == {"pending": True, "job_id": 1}
+    assert reader.run_cover_task(db, other_id) == {
         "ok": True,
         "image_url": "",
         "video_embed": None,
@@ -1174,8 +1332,8 @@ def test_known_video_link_media(api):
     )
     assert player == "https://www.pornhub.com/embed/0badc0de"
     assert thumb is None
-    assert api._video_media("https://example.com/watch/1") == (None, None)
-    assert api._video_media("") == (None, None)
+    assert api.media.video_media("https://example.com/watch/1") == (None, None)
+    assert api.media.video_media("") == (None, None)
 
 
 def test_page_meta_parsing(api, monkeypatch):
@@ -1184,8 +1342,8 @@ def test_page_meta_parsing(api, monkeypatch):
       <meta property="og:video:type" content="text/html" />
       <meta property="og:video:url" content="https://player.example.com/embed/1" />
       <title>x</title></head><body>...</body></html>"""
-    monkeypatch.setattr(api, "_fetch_page_head", lambda link: html)
-    assert api._fetch_page_meta("https://example.com/a") == (
+    monkeypatch.setattr(reader, "_fetch_page_head", lambda link: html)
+    assert reader._fetch_page_meta("https://example.com/a") == (
         "https://cdn.example.com/a.jpg",
         "https://player.example.com/embed/1",
     )
@@ -1195,8 +1353,8 @@ def test_page_meta_parsing(api, monkeypatch):
       <meta name="twitter:card" content="player" />
       <meta name="twitter:player" content="https://player.example.com/embed/2" />
     </head></html>"""
-    monkeypatch.setattr(api, "_fetch_page_head", lambda link: twitter)
-    assert api._fetch_page_meta("https://example.com/b") == (
+    monkeypatch.setattr(reader, "_fetch_page_head", lambda link: twitter)
+    assert reader._fetch_page_meta("https://example.com/b") == (
         "https://cdn.example.com/b.jpg",
         "https://player.example.com/embed/2",
     )
@@ -1204,24 +1362,24 @@ def test_page_meta_parsing(api, monkeypatch):
     # 非 iframe 的视频类型不当作播放器
     mp4 = b'<html><head><meta property="og:video:type" content="video/mp4" />' \
           b'<meta property="og:video:url" content="https://cdn.example.com/v.mp4" /></head></html>'
-    monkeypatch.setattr(api, "_fetch_page_head", lambda link: mp4)
-    assert api._fetch_page_meta("https://example.com/c") == (None, None)
+    monkeypatch.setattr(reader, "_fetch_page_head", lambda link: mp4)
+    assert reader._fetch_page_meta("https://example.com/c") == (None, None)
 
     # 非法协议/相对地址丢弃
     junk = b'<html><head><meta property="og:image" content="javascript:alert(1)" /></head></html>'
-    monkeypatch.setattr(api, "_fetch_page_head", lambda link: junk)
-    assert api._fetch_page_meta("https://example.com/d") == (None, None)
+    monkeypatch.setattr(reader, "_fetch_page_head", lambda link: junk)
+    assert reader._fetch_page_meta("https://example.com/d") == (None, None)
 
 
 def test_page_url_ssrf_guard(api):
-    assert api._is_safe_page_url("http://127.0.0.1/x") is False
-    assert api._is_safe_page_url("http://localhost/x") is False
-    assert api._is_safe_page_url("http://[::1]/x") is False
-    assert api._is_safe_page_url("http://169.254.169.254/x") is False
-    assert api._is_safe_page_url("http://239.524.461.384/x") is False
-    assert api._is_safe_page_url("file:///etc/passwd") is False
-    assert api._is_safe_page_url("javascript:alert(1)") is False
-    assert api._is_safe_page_url("https://example.com/x") is True
+    assert reader._is_safe_page_url("http://127.0.0.1/x") is False
+    assert reader._is_safe_page_url("http://localhost/x") is False
+    assert reader._is_safe_page_url("http://[::1]/x") is False
+    assert reader._is_safe_page_url("http://169.254.169.254/x") is False
+    assert reader._is_safe_page_url("http://239.524.461.384/x") is False
+    assert reader._is_safe_page_url("file:///etc/passwd") is False
+    assert reader._is_safe_page_url("javascript:alert(1)") is False
+    assert reader._is_safe_page_url("https://example.com/x") is True
 
 
 def test_parse_image_urls_unescapes_and_filters(api):
@@ -1229,26 +1387,26 @@ def test_parse_image_urls_unescapes_and_filters(api):
         "https://img.example.com/p?url=x?format=jpg&amp;name=orig|||"
         "https://cdn.example.com/a.mp4?tag=1|||javascript:alert(1)"
     )
-    assert api._parse_image_urls(raw) == [
+    assert api.media.parse_image_urls(raw) == [
         "https://img.example.com/p?url=x?format=jpg&name=orig"
     ]
-    assert api._parse_image_urls('["https://a.example.com/x.jpg"]') == [
+    assert api.media.parse_image_urls('["https://a.example.com/x.jpg"]') == [
         "https://a.example.com/x.jpg"
     ]
     # 缩略图路径里带 .mp4/ 但最终是 .jpg，不能误杀
     ph = "https://pix.example.com/videos/202611/18/1/original_1.mp4/plain/a.jpg"
-    assert api._parse_image_urls(ph) == [ph]
+    assert api.media.parse_image_urls(ph) == [ph]
 
 
 def test_content_cover_and_poster(api, tmp_path, monkeypatch):
-    assert api._content_cover(
+    assert api.media.content_cover(
         '<img src="https://cdn.example.com/a.jpg?x=1&amp;y=2">'
     ) == "https://cdn.example.com/a.jpg?x=1&y=2"
-    assert api._content_cover(
+    assert api.media.content_cover(
         '<img src="https://cdn.example.com/v.mp4">'
         '<video poster="https://cdn.example.com/poster.jpg"></video>'
     ) == "https://cdn.example.com/poster.jpg"
-    assert api._content_cover("<p>no media</p>") is None
+    assert api.media.content_cover("<p>no media</p>") is None
 
     db = tmp_path / "rss.db"
     _make_db(db)
@@ -1268,9 +1426,12 @@ def test_content_cover_and_poster(api, tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(
-        api, "_fetch_page_meta", lambda link: calls.append(link) or (None, None)
+        reader, "_fetch_page_meta", lambda link: calls.append(link) or (None, None)
     )
-    result = api.board_item_cover(vid)
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    assert api.board_item_cover(vid) == {"pending": True, "job_id": 1}
+    result = reader.run_cover_task(db, vid)
     assert result["image_url"] == "https://img.example.com/poster.jpg"
     assert result["video_embed"] is None
     # 正文（poster）已有封面时不再抓目标页
@@ -1284,9 +1445,12 @@ def test_filtered_view_uses_duplicate_flag(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
+    api._connect().close()
 
     conn = sqlite3.connect(db)
-    conn.execute("UPDATE articles SET ai_filter_result = 1 WHERE id = 1")
+    conn.execute(
+        "UPDATE articles SET ai_filter_result = 1, ai_filter_batch_state = 2 WHERE id = 1"
+    )
     conn.execute("UPDATE articles SET ai_filter_result = 0 WHERE id = 2")
     conn.commit()
     conn.close()
@@ -1313,6 +1477,200 @@ def test_filtered_articles_are_not_unread(api, tmp_path):
     assert meta["subscriptions"][0]["unread"] == 0
     # 「已过滤」视图仍然能看到它
     assert [i["title"] for i in api.board_items(view="filtered")["items"]] == ["未推送文章"]
+
+
+def test_pending_batch_reason_reports_untitled_and_failed_retries(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api._connect().close()
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
+        "VALUES (2, '', 1)"
+    )
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state, "
+        "ai_filter_checked_at) VALUES (2, 'retry me', 1, '2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    sub = next(s for s in api.board_meta()["subscriptions"] if s["id"] == 2)
+    assert sub["ai_filter_batch_pending_count"] == 2
+    assert "1 篇缺少标题" in sub["ai_filter_batch_pending_reason"]
+    assert "1 篇上次审核失败" in sub["ai_filter_batch_pending_reason"]
+
+
+def test_unreviewed_batch_articles_are_hidden_across_dashboard_routes(
+    api, tmp_path, monkeypatch
+):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    bootstrap = api._connect()
+    bootstrap.close()
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE articles SET title = ?, content = ?, ai_filter_result = 1, "
+        "ai_filter_batch_state = 1 WHERE id = 2",
+        ("pending secret title", "pending secret content"),
+    )
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, content, duplicate_of, "
+        "ai_filter_batch_state, ai_filter_result) "
+        "VALUES (2, 'pending duplicate', 'pending duplicate body', 1, 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO board_state (article_id, read_at, feedback, starred) "
+        "VALUES (2, NULL, -1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO article_notes (article_id, note_text) VALUES (2, 'private note')"
+    )
+    conn.execute(
+        "INSERT INTO ai_request_log "
+        "(created_at, kind, group_id, subscription_id, system_prompt, prompt, output) "
+        "VALUES ('2026-01-01', 'filter', 2, 2, 'system input secret', "
+        "'prompt input secret', 'output secret')"
+    )
+    log_id = conn.execute("SELECT MAX(id) FROM ai_request_log").fetchone()[0]
+    conn.commit()
+    conn.close()
+
+    meta = api.board_meta()
+    assert meta["counts"] == {"total": 1, "unread": 0, "starred": 0, "filtered": 0}
+    assert meta["subscriptions"][0]["ai_filter_batch_pending_count"] == 2
+    assert meta["subscriptions"][0]["ai_filter_batch_pending_reason"] == ""
+    assert meta["subscriptions"][0]["unread"] == 0
+    assert api.board_items(view="all")["total"] == 1
+    assert api.board_items(view="filtered")["items"] == []
+    assert api.board_items(q="pending secret")["total"] == 0
+    assert api.list_articles(keyword="pending secret")["total"] == 0
+    assert api.list_subscriptions()["subscriptions"][0]["unread_count"] == 0
+    assert api.board_item_detail(1)["duplicates"] == []
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_item_detail(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_item_detail(3)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.get_full_content(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.get_article_notes(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.save_article_notes(2, {"note_text": "overwrite"})
+    assert exc.value.status_code == 404
+
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_item_cover(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.translate_article(2, {"target_language": "zh-CN"})
+    assert exc.value.status_code == 404
+    assert jobs.submitted == []
+
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_mark_read(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_feedback(2, {"value": 1})
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_set_star(2, {"value": 1})
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.mark_article_read(2)
+    assert exc.value.status_code == 404
+    with pytest.raises(api.HTTPException) as exc:
+        api.star_article(2, {"value": True})
+    assert exc.value.status_code == 404
+    assert api.batch_mark_read({"article_ids": [2, 3], "read": True})["count"] == 0
+    assert api.board_read_all({"view": "all"})["marked"] == 1
+    assert api.batch_mark_read({"article_ids": [1, 2, 3], "read": False})["count"] == 1
+
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT read_at, feedback, starred FROM board_state WHERE article_id = 2"
+    ).fetchone() == (None, -1, 1)
+    conn.close()
+
+    log = api.board_ai_log_detail(log_id)
+    assert log["prompt"] == log["output"] == log["system_prompt"] == ""
+    assert api.board_ai_logs(q="output secret")["total"] == 0
+
+
+def test_ai_log_hides_only_the_pending_batch(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api._connect().close()
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE articles SET ai_filter_batch_state = 1 WHERE id = 2")
+    pending_prompt = "当前文章：" + json.dumps([{"id": 2, "title": "pending"}])
+    reviewed_prompt = "当前文章：" + json.dumps([{"id": 1, "title": "reviewed"}])
+    logs = []
+    for kind, prompt in (("filter", pending_prompt), ("filter", reviewed_prompt), ("summary", "summary")):
+        cursor = conn.execute(
+            "INSERT INTO ai_request_log (created_at, kind, group_id, subscription_id, prompt, error) "
+            "VALUES ('2026-01-01', ?, 2, 2, ?, ?)",
+            (kind, prompt, "pending title in error" if prompt == pending_prompt else ""),
+        )
+        logs.append(cursor.lastrowid)
+    conn.commit()
+    conn.close()
+
+    assert api.board_ai_log_detail(logs[0])["prompt"] == ""
+    assert "pending title" not in api.board_ai_log_detail(logs[0])["error"]
+    assert api.board_ai_logs(q="pending title")["total"] == 0
+    assert "pending title" not in str(api.board_ai_logs()["items"])
+    assert api.board_ai_log_detail(logs[1])["prompt"] == reviewed_prompt
+    assert api.board_ai_log_detail(logs[2])["prompt"] == "summary"
+
+
+def test_dashboard_job_status_returns_job_or_404(api, tmp_path, monkeypatch):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    jobs = _FakeJobQueue()
+    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
+    jobs.submit("cover", {"article_id": 2})
+    assert api.board_job_status(1) == {
+        "state": "pending", "result": None, "error": None, "worker_active": False,
+    }
+    with pytest.raises(api.HTTPException) as exc:
+        api.board_job_status(99)
+    assert exc.value.status_code == 404
+
+
+def test_dashboard_job_queue_loads_by_plugin_path(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+
+    queued = api.board_item_cover(2)
+    assert queued["pending"] is True
+    assert api.board_job_status(queued["job_id"]) == {
+        "state": "pending",
+        "worker_active": False,
+        "result": None,
+        "error": "",
+    }
+
+
+def test_dashboard_can_open_a_queue_only_database(api, tmp_path):
+    db = tmp_path / "rss.db"
+    api._db_path = lambda: db
+    api._job_queue().submit("fetch", {"subscription_id": None})
+    conn = api._connect()
+    assert conn is not None
+    conn.close()
 
 
 def test_long_subscription_url_is_accepted(api, tmp_path):

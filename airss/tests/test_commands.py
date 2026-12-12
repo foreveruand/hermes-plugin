@@ -19,7 +19,7 @@ async def _handlers(tmp_path):
     config = AIRSSConfig()
     fetcher = RSSFetcher()
     scheduler = RSSScheduler(None, db, fetcher, config)
-    return db, RSSCommandHandlers(db, scheduler, fetcher, config)
+    return db, RSSCommandHandlers(db, scheduler, config)
 
 
 @pytest.mark.asyncio
