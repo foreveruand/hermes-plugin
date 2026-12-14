@@ -262,110 +262,139 @@ def test_subscription_crud(api, tmp_path):
     assert deleted["ok"] is True
 
 
-def test_ai_filter_batch_mode_roundtrip_and_drain_cutoffs(api, tmp_path):
+def test_legacy_filter_state_is_released_and_filter_settings_are_gone(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
+    api._connect().close()
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE subscriptions SET ai_filter_enabled = 1, ai_filter_batch_enabled = 1, "
+        "ai_filter_prompt = 'legacy rule', ai_filter_ref_count = 9, "
+        "ai_filter_drain_through_id = 2, ai_filter_drain_batch_size = 3 WHERE id = 2"
+    )
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state, ai_filter_result) "
+        "VALUES (2, 'legacy pending', 1, NULL)"
+    )
+    pending_id = conn.execute("SELECT MAX(id) FROM articles").fetchone()[0]
+    conn.execute(
+        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state, ai_filter_result) "
+        "VALUES (2, 'historical filtered', 2, 1)"
+    )
+    filtered_id = conn.execute("SELECT MAX(id) FROM articles").fetchone()[0]
+    conn.execute(
+        "INSERT INTO board_config (key, value) VALUES ('ai_filter_prompt', 'legacy')"
+    )
+    # Simulate an old database migrated by a newer plugin: clear the schema marker
+    # so the next dashboard connection runs the one-shot legacy migration.
+    conn.execute(
+        "DELETE FROM board_config WHERE key = 'airss_schema_version'"
+    )
+    conn.commit()
+    conn.close()
 
+    # Opening the dashboard applies the one-shot legacy migration.
+    meta = api.board_meta()
+    assert meta["available"] is True
+    conn = sqlite3.connect(db)
+    assert conn.execute(
+        "SELECT ai_filter_batch_state FROM articles WHERE id = ?", (pending_id,)
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT ai_filter_batch_state, ai_filter_result FROM articles WHERE id = ?",
+        (filtered_id,),
+    ).fetchone() == (2, 1)
+    assert conn.execute(
+        "SELECT ai_filter_batch_enabled, ai_filter_drain_through_id, "
+        "ai_filter_drain_batch_size FROM subscriptions WHERE id = 2"
+    ).fetchone() == (0, None, None)
+    # 旧过滤提示词作为历史配置保留，但不再被任何页面或服务读取。
+    assert conn.execute(
+        "SELECT value FROM board_config WHERE key = 'ai_filter_prompt'"
+    ).fetchone()[0] == "legacy"
+    assert conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='ai_filter_previous_drains'"
+    ).fetchone() is None
+    assert conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' "
+        "AND name LIKE 'airss_reading_image_group%'"
+    ).fetchone() is None
+    conn.close()
+
+    settings = api.board_settings()
+    assert "ai_filter" not in settings
+    assert settings["reading"]["title"]["default_prompt"]
+    # Deprecated subscription-level filter fields are no longer writable.
     with pytest.raises(api.HTTPException) as exc:
-        api.create_subscription(
-            {
-                "url": "https://example.com/batch-invalid.xml",
-                "name": "Batch invalid",
-                "ai_filter_enabled": True,
-                "ai_filter_batch_enabled": True,
-            }
+        api.update_subscription(2, {"ai_filter_prompt": "ignored"})
+    assert exc.value.status_code == 400
+
+
+def test_score_filter_is_dynamic_across_lists_counts_and_group_overrides(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api._connect().close()
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE subscriptions SET ai_filter_enabled = 1, visible_in_panel = 1 WHERE id = 2"
+    )
+    ids = {}
+    for title, score in (("unscored", None), ("low", 30), ("equal", 40), ("high", 80)):
+        cur = conn.execute(
+            "INSERT INTO articles (subscription_id, title, link, fetched_at) "
+            "VALUES (2, ?, ?, '2026-01-01T00:00:00+00:00')",
+            (title, "https://example.com/" + title),
         )
-    assert exc.value.status_code == 400
-
-    api.board_set_ai_filter_settings({"batch_size": 4, "ref_count": 8, "prompt": "Example rule"})
-    created = api.create_subscription(
-        {
-            "url": "https://example.com/batch.xml",
-            "name": "Batch feed",
-            "ai_filter_enabled": True,
-            "ai_filter_batch_enabled": True,
-        }
-    )
-    sub = created["subscription"]
-    sub_id = created["id"]
-    assert sub["ai_filter_enabled"] is True
-    assert sub["ai_filter_batch_enabled"] is True
-    assert sub["ai_filter_batch_pending_count"] == 0
-
-    conn = sqlite3.connect(db)
-    cur = conn.execute(
-        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
-        "VALUES (?, 'pending one', 1)",
-        (sub_id,),
-    )
-    first_pending = cur.lastrowid
+        ids[title] = cur.lastrowid
+        if score is not None:
+            conn.execute(
+                "INSERT INTO reading_scores (article_id, group_id, content_score, "
+                "interest_score, total_score, level, reason, preference_version, "
+                "batch_id, scored_at, version) "
+                "VALUES (?, 2, ?, NULL, ?, 'A', 'reason', 0, 'fixture', "
+                "'2026-01-01T00:00:00+00:00', 1)",
+                (cur.lastrowid, score, score),
+            )
     conn.commit()
     conn.close()
 
-    disabled = api.update_subscription(sub_id, {"ai_filter_enabled": False})
-    assert disabled["subscription"]["ai_filter_enabled"] is False
-    assert disabled["subscription"]["ai_filter_batch_enabled"] is True
-    assert disabled["subscription"]["ai_filter_batch_pending_count"] == 1
-    conn = sqlite3.connect(db)
-    assert conn.execute(
-        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
-        "FROM subscriptions WHERE id = ?",
-        (sub_id,),
-    ).fetchone() == (first_pending, 4)
-    conn.close()
+    # Default threshold 0 means no new scored articles are hidden.
+    normal = api.board_items(view="all", limit=50)
+    assert {item["id"] for item in normal["items"]} >= set(ids.values())
 
-    # Reactivation leaves the previous drain boundary intact.
-    api.update_subscription(sub_id, {"ai_filter_enabled": True})
     conn = sqlite3.connect(db)
-    assert conn.execute(
-        "SELECT ai_filter_drain_through_id FROM subscriptions WHERE id = ?", (sub_id,)
-    ).fetchone()[0] == first_pending
-    second = conn.execute(
-        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
-        "VALUES (?, 'pending two', 1)",
-        (sub_id,),
-    ).lastrowid
+    conn.execute("INSERT INTO board_config (key, value) "
+                 "VALUES ('reading_filter_min_score', '40')")
     conn.commit()
     conn.close()
+    visible = {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert ids["low"] not in visible
+    assert {ids["unscored"], ids["equal"], ids["high"]} <= visible
+    filtered = {item["id"]: item for item in api.board_items(view="filtered", limit=50)["items"]}
+    assert ids["low"] in filtered
+    assert filtered[ids["low"]]["filter_kind"] == "score"
+    assert filtered[ids["low"]]["filter_threshold"] == 40
+    assert api.board_meta()["counts"]["filtered"] >= 1
 
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_set_ai_filter_settings({"batch_size": 0})
-    assert exc.value.status_code == 400
-    assert api.board_settings()["ai_filter"]["batch_size"] == 4
-    saved = api.board_set_ai_filter_settings({"batch_size": 2})
-    assert saved["ai_filter"] == {"batch_size": 2, "ref_count": 8, "prompt": "Example rule"}
+    # A group-level 0 override is explicit and does not inherit global 40.
+    api.board_update_group_reading(2, {"filter_min_score": 0})
+    visible = {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert ids["low"] in visible
 
-    # A second shutdown captures a separate range with its own batch size.
-    api.update_subscription(sub_id, {"ai_filter_batch_enabled": False})
-    conn = sqlite3.connect(db)
-    assert conn.execute(
-        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
-        "FROM subscriptions WHERE id = ?",
-        (sub_id,),
-    ).fetchone() == (second, 2)
-    assert conn.execute(
-        "SELECT through_id, batch_size FROM ai_filter_previous_drains WHERE subscription_id = ?",
-        (sub_id,),
-    ).fetchall() == [(first_pending, 4)]
-    third = conn.execute(
-        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
-        "VALUES (?, 'post-cutoff', 1)",
-        (sub_id,),
-    ).lastrowid
-    conn.commit()
-    conn.close()
+    # Raising the threshold hides existing scores immediately; lowering restores.
+    api.board_update_group_reading(2, {"filter_min_score": 60})
+    visible = {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert ids["equal"] not in visible and ids["high"] in visible
+    api.board_update_group_reading(2, {"filter_min_score": 40})
+    visible = {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert ids["equal"] in visible
 
-    # A later global setting change cannot erase or widen the captured drain.
-    api.board_set_ai_filter_settings({"batch_size": 0})
-    conn = sqlite3.connect(db)
-    assert conn.execute(
-        "SELECT ai_filter_drain_through_id, ai_filter_drain_batch_size "
-        "FROM subscriptions WHERE id = ?",
-        (sub_id,),
-    ).fetchone() == (second, 2)
-    conn.close()
-    assert third > second
+    # Disabling the source filter restores low scores without model calls.
+    api.update_subscription(2, {"ai_filter_enabled": False})
+    visible = {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert ids["low"] in visible
 
 
 def test_group_crud_and_delete_guard(api, tmp_path):
@@ -881,18 +910,169 @@ def test_board_reading_settings_roundtrip(api, tmp_path):
     api._db_path = lambda: db
 
     # 缺省开：与旧版 localStorage 的默认值保持一致
-    assert api.board_settings()["reading"] == {"scroll_read": True}
-    assert api.board_meta()["reading"] == {"scroll_read": True}
+    defaults = api.board_settings()["reading"]
+    assert defaults["scroll_read"] is True
+    assert defaults["enabled"] is False
+    assert defaults["first_enabled_at"] is None
+    assert api.board_meta()["reading"] == defaults
 
     saved = api.board_set_reading_settings({"scroll_read": False})
     assert saved["ok"] is True
-    assert saved["reading"] == {"scroll_read": False}
-    assert api.board_settings()["reading"] == {"scroll_read": False}
-    assert api.board_meta()["reading"] == {"scroll_read": False}
+    assert saved["reading"] == dict(defaults, scroll_read=False)
+    assert api.board_settings()["reading"] == saved["reading"]
+    assert api.board_meta()["reading"] == saved["reading"]
 
     with pytest.raises(api.HTTPException) as exc:
         api.board_set_reading_settings({"scroll_read": "0"})
     assert exc.value.status_code == 400
+
+
+def test_reading_first_enable_global_params_and_atomic_group_overrides(api, tmp_path):
+    from datetime import datetime, timedelta
+
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    saved = api.board_set_reading_settings({
+        "enabled": True,
+        "params": {
+            "batch_size": 20,
+            "max_wait_hours": 4,
+            "min_batch": 2,
+            "filter_min_score": 35,
+        },
+    })["reading"]
+    start = datetime.fromisoformat(saved["first_enabled_at"])
+    assert start - datetime.fromisoformat(saved["candidate_since"]) == timedelta(hours=24)
+    assert saved["params"]["max_wait_hours"] == 4
+    assert saved["params"]["filter_min_score"] == 35
+    for params in ({"min_batch": 101}, {"batch_size": 0}, {"min_batch": 1.5}):
+        with pytest.raises(api.HTTPException):
+            api.board_set_reading_settings({"enabled": False, "params": params})
+        assert api.board_settings()["reading"] == saved
+    api.board_set_reading_settings({"enabled": False})
+    assert api.board_set_reading_settings({"enabled": True})["reading"] == saved
+
+    group = api.board_update_group_reading(2, {
+        "score_prompt": "只看深度分析",
+        "preference": "教程",
+        "batch_size": 10,
+        "max_wait_hours": 3,
+        "min_batch": 2,
+        "filter_min_score": 0,
+    })["group"]
+    assert group["sources"]["batch_size"] == "group"
+    assert group["overrides"]["filter_min_score"] == 0
+    assert group["score_prompt_source"] == "group"
+    assert group["preference"] == "教程"
+    assert group["overrides"]["max_wait_hours"] == 3
+
+    reset = api.board_update_group_reading(2, {
+        "reset": ["score_prompt", "batch_size", "max_wait_hours", "min_batch", "filter_min_score"],
+    })["group"]
+    assert reset["overrides"] == {}
+    assert reset["score_prompt_source"] == "default"
+    assert reset["preference"] == "教程"  # 恢复评分参数不影响个人兴趣偏好
+    with sqlite3.connect(db) as conn:
+        config = api._group_reading_config(conn, 2)
+    assert config["preference"] == "教程"
+    assert "score_prompt" not in config
+
+    # 图片分组同样可配置策略。
+    api.board_set_group_panel(2, {"in_all": False})
+    image_group = api.board_update_group_reading(2, {"filter_min_score": 10})["group"]
+    assert image_group["image"] is True
+    assert image_group["effective"]["filter_min_score"] == 10
+
+def test_smart_cursor_freezes_late_scores(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_set_reading_settings({"enabled": True})
+    score_sql = """INSERT INTO reading_scores
+        (article_id, group_id, content_score, total_score, level, scored_at, version)
+        VALUES (?, 2, ?, ?, 'S', ?, ?)"""
+    now = api._now_iso()
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO articles (subscription_id, title, link) VALUES (2, '测试', 'https://example.com/c')")
+        conn.execute("UPDATE articles SET fetched_at = ?", (now,))
+        conn.executemany(score_sql, [(1, 85, 85, now, 1), (3, 85, 85, now, 1)])
+        api._write_board_config(conn, "reading_scores_version", "1")
+    first = api.board_items(view="all", sort="smart", limit=1)
+    assert [i["id"] for i in first["items"]] == [3]
+    with sqlite3.connect(db) as conn:
+        conn.execute(score_sql, (2, 99, 99, now, 2))
+        api._write_board_config(conn, "reading_scores_version", "2")
+    rest = api.board_items(view="all", sort="smart", smart_cursor=first["next_smart_cursor"])
+    assert [i["id"] for i in rest["items"]] == [1, 2]
+    assert rest["items"][-1]["total_score"] is None
+    synced = api.board_items(view="all", sort="smart", smart_version=first["version"])
+    assert [i["id"] for i in synced["items"]] == [3, 1, 2]
+    assert api.board_items(view="all", sort="smart")["items"][0]["id"] == 2
+
+
+def test_delete_subscription_recomputes_focus_from_remaining_reports(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_set_reading_settings({"enabled": True})
+    now = api._now_iso()
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO subscriptions (id, name, url, source_group_id) "
+                     "VALUES (3, '来源乙', 'https://example.com/other', 2)")
+        conn.execute("INSERT INTO articles (subscription_id, title, fetched_at) "
+                     "VALUES (3, '报道乙', ?)", (now,))
+        conn.execute("INSERT INTO reading_events (id, group_id, title, score, last_report_at, created_at) "
+                     "VALUES (1, 2, '事件', 95, ?, ?)", (now, now))
+        conn.executemany("INSERT INTO reading_scores "
+                         "(article_id, group_id, content_score, total_score, level, scored_at) "
+                         "VALUES (?, 2, ?, ?, 'A', ?)", [(2, 95, 95, now), (3, 81, 81, now)])
+        conn.executemany("INSERT INTO reading_event_reports(event_id, article_id, group_id, added_at) "
+                         "VALUES (1, ?, 2, ?)", [(2, now), (3, now)])
+    api.board_delete_subscription(2)
+    event = api.board_focus(2)["groups"][0]["events"][0]
+    assert event["score"] == 81
+    assert [report["id"] for report in event["reports"]] == [3]
+
+
+def test_focus_read_snapshot_expiry_and_image_groups_participate(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_set_reading_settings({"enabled": True})
+    now = api._now_iso()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE articles SET fetched_at = ?", (now,))
+        conn.executemany(
+            "INSERT INTO reading_scores (article_id, group_id, content_score, "
+            "total_score, level, scored_at) VALUES (?, 2, ?, ?, 'A', ?)",
+            [(1, 90, 90, now), (2, 90, 90, now)],
+        )
+        conn.execute("INSERT INTO reading_events (id, group_id, title, score, last_report_at, created_at) "
+                     "VALUES (1, 2, '事件', 90, ?, ?)", (now, now))
+        conn.executemany("INSERT INTO reading_event_reports(event_id, article_id, group_id, added_at) "
+                         "VALUES (1, ?, 2, ?)", [(1, now), (2, now)])
+
+    def reports():
+        return api.board_focus(2)["groups"][0]["events"][0]["reports"]
+
+    shown = reports()
+    assert {item["id"]: item["read"] for item in shown} == {1: True, 2: False}
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO articles (id, subscription_id, title, link, fetched_at) "
+                     "VALUES (3, 2, '更新', 'https://example.com/c', ?)", (now,))
+        conn.execute("INSERT INTO reading_scores (article_id, group_id, content_score, "
+                     "total_score, level, scored_at) VALUES (3, 2, 90, 90, 'A', ?)", (now,))
+        conn.execute("INSERT INTO reading_event_reports(event_id, article_id, group_id, added_at) "
+                     "VALUES (1, 3, 2, ?)", (now,))
+    api.board_read_many({"ids": [item["id"] for item in shown]})
+    assert [item["id"] for item in reports() if not item["read"]] == [3]
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE reading_events SET last_report_at = datetime('now', '-25 hours')")
+    assert not api.board_focus(2)["groups"][0]["events"]
+    # 图片分组只决定阅读入口；今日焦点仍包含该分组。
+    api.board_set_group_panel(2, {"in_all": False})
+    assert api.board_focus(2)["groups"]
 
 
 def test_board_manual_fetch_request_and_status(api, tmp_path):
@@ -1048,7 +1228,8 @@ def test_add_subscriber_backfills_existing_articles(api, tmp_path):
     assert result["remaining_subscribers"] == 1
     assert result["subscription_stopped"] is False
     assert result["subscriber"]["adapter_type"] == "telegram"
-    assert result["backfilled"] == 2
+    # 旧版批次待审文章在迁移后已解除隐藏，和其他既有文章一起回填。
+    assert result["backfilled"] == 3
 
     conn = sqlite3.connect(db)
     rows = conn.execute(
@@ -1056,8 +1237,7 @@ def test_add_subscriber_backfills_existing_articles(api, tmp_path):
         (result["subscriber"]["id"],),
     ).fetchall()
     conn.close()
-    assert [r[0] for r in rows] == [1, 2]
-    assert pending_id not in [r[0] for r in rows]
+    assert [r[0] for r in rows] == [1, 2, pending_id]
     assert api.list_subscribers(2)["subscribers"][0]["umo"] == "telegram:300"
 
     with pytest.raises(api.HTTPException) as exc:
@@ -1188,12 +1368,19 @@ def test_group_in_all_toggle_scopes_aggregate(api, tmp_path):
     assert group2["in_all"] is False
     assert meta["counts"]["total"] == 0
     assert api.board_items(view="all")["total"] == 0
-    # 明确选中该分组或订阅时照常显示
-    assert api.board_items(view="all", group_id=2)["total"] == 2
-    assert api.board_items(view="all", subscription_id=2)["total"] == 2
+    # 即使显式指定分组或订阅也只能在图片页显示。
+    for filters in ({"group_id": 2}, {"subscription_id": 2}, {"q": "文章"}):
+        assert api.board_items(view="all", **filters)["total"] == 0
+        assert api.board_items(view="all", images=True, **filters)["total"] == 2
+        assert api.board_read_all({"view": "all", **filters})["marked"] == 0
+    assert api.board_meta(images=True)["counts"]["unread"] == 1
+    api.board_set_star(2, {"value": True})
+    assert api.board_items(view="starred")["total"] == 0
+    assert api.board_items(view="starred", images=True)["total"] == 1
+    api.board_read_many({"ids": [2]})
     # 聚合已读也不会波及被排除的分组
     assert api.board_read_all({"view": "all"})["marked"] == 0
-    assert api.board_item_detail(2)["read"] is False
+    assert api.board_item_detail(2, images=True)["read"] is False
 
     api.board_set_group_panel(2, {"in_all": True})
     assert api.board_meta()["counts"]["total"] == 2
@@ -1479,174 +1666,82 @@ def test_filtered_articles_are_not_unread(api, tmp_path):
     assert [i["title"] for i in api.board_items(view="filtered")["items"]] == ["未推送文章"]
 
 
-def test_pending_batch_reason_reports_untitled_and_failed_retries(api, tmp_path):
-    db = tmp_path / "rss.db"
-    _make_db(db)
-    api._db_path = lambda: db
-    api._connect().close()
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state) "
-        "VALUES (2, '', 1)"
-    )
-    conn.execute(
-        "INSERT INTO articles (subscription_id, title, ai_filter_batch_state, "
-        "ai_filter_checked_at) VALUES (2, 'retry me', 1, '2026-01-01T00:00:00+00:00')"
-    )
-    conn.commit()
-    conn.close()
-
-    sub = next(s for s in api.board_meta()["subscriptions"] if s["id"] == 2)
-    assert sub["ai_filter_batch_pending_count"] == 2
-    assert "1 篇缺少标题" in sub["ai_filter_batch_pending_reason"]
-    assert "1 篇上次审核失败" in sub["ai_filter_batch_pending_reason"]
-
-
-def test_unreviewed_batch_articles_are_hidden_across_dashboard_routes(
-    api, tmp_path, monkeypatch
-):
+def test_released_pending_articles_are_visible_but_historical_filter_stays(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
     bootstrap = api._connect()
     bootstrap.close()
     conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE articles SET title = ?, content = ?, ai_filter_result = 1, "
-        "ai_filter_batch_state = 1 WHERE id = 2",
-        ("pending secret title", "pending secret content"),
-    )
-    conn.execute(
-        "INSERT INTO articles (subscription_id, title, content, duplicate_of, "
-        "ai_filter_batch_state, ai_filter_result) "
-        "VALUES (2, 'pending duplicate', 'pending duplicate body', 1, 1, 1)"
-    )
-    conn.execute(
-        "INSERT INTO board_state (article_id, read_at, feedback, starred) "
-        "VALUES (2, NULL, -1, 1)"
-    )
-    conn.execute(
-        "INSERT INTO article_notes (article_id, note_text) VALUES (2, 'private note')"
-    )
+    pending_id = conn.execute(
+        "INSERT INTO articles (subscription_id, title, content, ai_filter_batch_state) "
+        "VALUES (2, 'released pending title', 'released pending content', 1)"
+    ).lastrowid
+    historical_id = conn.execute(
+        "INSERT INTO articles (subscription_id, title, content, ai_filter_batch_state, "
+        "ai_filter_result) VALUES (2, 'historical filtered title', 'body', 2, 1)"
+    ).lastrowid
+    duplicate_id = conn.execute(
+        "INSERT INTO articles (subscription_id, title, duplicate_of, ai_filter_batch_state) "
+        "VALUES (2, 'still duplicate', 1, 1)"
+    ).lastrowid
     conn.execute(
         "INSERT INTO ai_request_log "
         "(created_at, kind, group_id, subscription_id, system_prompt, prompt, output) "
-        "VALUES ('2026-01-01', 'filter', 2, 2, 'system input secret', "
-        "'prompt input secret', 'output secret')"
+        "VALUES ('2026-01-01', 'filter', 2, 2, 'legacy system', "
+        "'legacy prompt', 'legacy output')"
     )
     log_id = conn.execute("SELECT MAX(id) FROM ai_request_log").fetchone()[0]
     conn.commit()
     conn.close()
 
+    # First dashboard open releases state-1 rows and keeps historical filter rows.
     meta = api.board_meta()
-    assert meta["counts"] == {"total": 1, "unread": 0, "starred": 0, "filtered": 0}
-    assert meta["subscriptions"][0]["ai_filter_batch_pending_count"] == 2
-    assert meta["subscriptions"][0]["ai_filter_batch_pending_reason"] == ""
-    assert meta["subscriptions"][0]["unread"] == 0
-    assert api.board_items(view="all")["total"] == 1
-    assert api.board_items(view="filtered")["items"] == []
-    assert api.board_items(q="pending secret")["total"] == 0
-    assert api.list_articles(keyword="pending secret")["total"] == 0
-    assert api.list_subscriptions()["subscriptions"][0]["unread_count"] == 0
-    assert api.board_item_detail(1)["duplicates"] == []
+    assert pending_id in {item["id"] for item in api.board_items(view="all", limit=50)["items"]}
+    assert pending_id in {
+        item["id"] for item in api.board_items(q="released pending", limit=50)["items"]
+    }
+    assert api.board_item_detail(pending_id)["available"] is True
+    assert api.board_item_detail(pending_id)["title"] == "released pending title"
 
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_item_detail(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_item_detail(3)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.get_full_content(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.get_article_notes(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.save_article_notes(2, {"note_text": "overwrite"})
-    assert exc.value.status_code == 404
+    assert historical_id not in {
+        item["id"] for item in api.board_items(view="all", limit=50)["items"]
+    }
+    filtered = api.board_items(view="filtered", limit=50)["items"]
+    assert historical_id in {item["id"] for item in filtered}
+    assert next(item for item in filtered if item["id"] == historical_id)["filter_kind"] == "ai"
 
-    jobs = _FakeJobQueue()
-    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_item_cover(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.translate_article(2, {"target_language": "zh-CN"})
-    assert exc.value.status_code == 404
-    assert jobs.submitted == []
+    assert duplicate_id not in {
+        item["id"] for item in api.board_items(view="all", limit=50)["items"]
+    }
+    duplicates = api.board_item_detail(1)["duplicates"]
+    assert [item["id"] for item in duplicates] == [duplicate_id]
+    assert meta["subscriptions"][0]["unread"] >= 1
 
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_mark_read(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_set_feedback(2, {"value": 1})
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_set_star(2, {"value": 1})
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.mark_article_read(2)
-    assert exc.value.status_code == 404
-    with pytest.raises(api.HTTPException) as exc:
-        api.star_article(2, {"value": True})
-    assert exc.value.status_code == 404
-    assert api.batch_mark_read({"article_ids": [2, 3], "read": True})["count"] == 0
-    assert api.board_read_all({"view": "all"})["marked"] == 1
-    assert api.batch_mark_read({"article_ids": [1, 2, 3], "read": False})["count"] == 1
-
-    conn = sqlite3.connect(db)
-    assert conn.execute(
-        "SELECT read_at, feedback, starred FROM board_state WHERE article_id = 2"
-    ).fetchone() == (None, -1, 1)
-    conn.close()
-
+    # Historical AI filter logs remain readable; only the independent service is gone.
     log = api.board_ai_log_detail(log_id)
-    assert log["prompt"] == log["output"] == log["system_prompt"] == ""
-    assert api.board_ai_logs(q="output secret")["total"] == 0
+    assert log["kind"] == "filter"
+    assert log["prompt"] == "legacy prompt"
+    assert api.board_ai_logs(kind="filter")["total"] == 1
 
 
-def test_ai_log_hides_only_the_pending_batch(api, tmp_path):
+def test_ai_log_filter_history_is_queryable_but_new_filter_kind_is_not_written(api, tmp_path):
     db = tmp_path / "rss.db"
     _make_db(db)
     api._db_path = lambda: db
     api._connect().close()
-    conn = sqlite3.connect(db)
-    conn.execute("UPDATE articles SET ai_filter_batch_state = 1 WHERE id = 2")
-    pending_prompt = "当前文章：" + json.dumps([{"id": 2, "title": "pending"}])
-    reviewed_prompt = "当前文章：" + json.dumps([{"id": 1, "title": "reviewed"}])
-    logs = []
-    for kind, prompt in (("filter", pending_prompt), ("filter", reviewed_prompt), ("summary", "summary")):
-        cursor = conn.execute(
-            "INSERT INTO ai_request_log (created_at, kind, group_id, subscription_id, prompt, error) "
-            "VALUES ('2026-01-01', ?, 2, 2, ?, ?)",
-            (kind, prompt, "pending title in error" if prompt == pending_prompt else ""),
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO ai_request_log (created_at, kind, prompt) "
+            "VALUES ('2026-01-01', 'filter', 'legacy prompt')"
         )
-        logs.append(cursor.lastrowid)
-    conn.commit()
-    conn.close()
-
-    assert api.board_ai_log_detail(logs[0])["prompt"] == ""
-    assert "pending title" not in api.board_ai_log_detail(logs[0])["error"]
-    assert api.board_ai_logs(q="pending title")["total"] == 0
-    assert "pending title" not in str(api.board_ai_logs()["items"])
-    assert api.board_ai_log_detail(logs[1])["prompt"] == reviewed_prompt
-    assert api.board_ai_log_detail(logs[2])["prompt"] == "summary"
-
-
-def test_dashboard_job_status_returns_job_or_404(api, tmp_path, monkeypatch):
-    db = tmp_path / "rss.db"
-    _make_db(db)
-    api._db_path = lambda: db
-    jobs = _FakeJobQueue()
-    monkeypatch.setattr(api, "_job_queue", lambda: jobs)
-    jobs.submit("cover", {"article_id": 2})
-    assert api.board_job_status(1) == {
-        "state": "pending", "result": None, "error": None, "worker_active": False,
-    }
-    with pytest.raises(api.HTTPException) as exc:
-        api.board_job_status(99)
-    assert exc.value.status_code == 404
+        conn.execute(
+            "INSERT INTO ai_request_log (created_at, kind, prompt) "
+            "VALUES ('2026-01-02', 'reading_score', 'score prompt')"
+        )
+    assert api.board_ai_logs(kind="filter")["total"] == 1
+    assert api.board_ai_logs(kind="reading_score")["total"] == 1
+    assert api.board_ai_logs(kind="summary")["total"] == 0
 
 
 def test_dashboard_job_queue_loads_by_plugin_path(api, tmp_path):
@@ -1671,6 +1766,9 @@ def test_dashboard_can_open_a_queue_only_database(api, tmp_path):
     conn = api._connect()
     assert conn is not None
     conn.close()
+    assert not api.board_focus()["available"]
+    assert not api.board_reading_status()["available"]
+    assert not api.board_set_reading_settings({"enabled": True})["ok"]
 
 
 def test_long_subscription_url_is_accepted(api, tmp_path):
@@ -1739,3 +1837,160 @@ def test_duplicate_articles_hidden_from_lists_but_listed_in_detail(api, tmp_path
     duplicate = api.board_item_detail(3)
     assert duplicate["duplicate_of"] == 2
     assert duplicate["duplicate_of_article"]["id"] == 2
+
+    api.board_update_subscription(3, {"source_group_id": 1})
+    api.board_set_group_panel(1, {"in_all": False})
+    assert api.board_item_detail(2)["duplicates"] == []
+    assert not api.board_item_detail(3, images=True).get("duplicate_of_article")
+
+
+def test_reading_log_kinds_are_independent(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_settings()
+    kinds = ("reading_score", "reading_focus", "filter", "summary")
+    with sqlite3.connect(db) as conn:
+        conn.executemany("INSERT INTO ai_request_log (created_at, kind) VALUES (?, ?)",
+                         [(api._now_iso(), kind) for kind in kinds])
+    for kind in kinds:
+        assert [log["kind"] for log in api.board_ai_logs(kind=kind)["items"]] == [kind]
+
+
+def test_reading_status_excludes_live_reads_and_image_panel_keeps_queue(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_set_reading_settings({"enabled": True})
+    now = api._now_iso()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE articles SET fetched_at = ?", (now,))
+        conn.executemany("INSERT INTO reading_queue(article_id, subscription_id, group_id, eligible_at) "
+                         "VALUES (?, 2, 2, ?)", [(1, now), (2, now)])
+    assert api.board_reading_status()["pending"] == 1  # 第一篇有推送记录
+    api.board_mark_read(2)
+    assert api.board_focus()["pending"] == 0
+    # 图片分区只改变阅读入口，不再清理评分队列或偏好。
+    api.board_set_group_panel(2, {"in_all": False})
+    with sqlite3.connect(db) as conn:
+        # 标记已读会通过 board_state 触发器移除该行；图片分区不再额外清理。
+        assert len(conn.execute("SELECT * FROM reading_queue").fetchall()) == 1
+
+
+def test_strategy_page_exposes_all_groups_sources_and_counts(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api._connect().close()
+    api.board_set_global_score_prompt({"prompt": "全局评分规则"})
+    api.board_update_group_reading(2, {
+        "score_prompt": "分组评分规则",
+        "preference": "教程",
+        "filter_min_score": 0,
+    })
+    api.board_set_group_panel(2, {"in_all": False})
+
+    data = api.board_strategy()
+    assert data["available"] is True
+    assert data["reading"]["title"]["effective_prompt"] == "全局评分规则"
+    groups = {group["id"]: group for group in data["groups"]}
+    assert groups[1]["score_prompt_source"] == "global"
+    assert groups[1]["effective_score_prompt"] == "全局评分规则"
+    assert groups[2]["image"] is True
+    assert groups[2]["score_prompt_source"] == "group"
+    assert groups[2]["effective_score_prompt"] == "分组评分规则"
+    assert groups[2]["overrides"]["filter_min_score"] == 0
+    assert groups[2]["preference"] == "教程"
+    assert groups[2]["summary_prompt_source"] == "group"
+    assert groups[2]["subscription_count"] == 1
+    assert groups[2]["summary_enabled_count"] == 1
+    assert groups[2]["exclude_from_focus_count"] == 0
+    assert data["default_summary_prompt"]
+
+
+def test_batch_ai_switches_update_only_selected_sources(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api._connect().close()
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO subscriptions (id, name, url, source_group_id, ai_filter_enabled) "
+            "VALUES (3, '第一组订阅', 'https://example.com/group1.xml', 1, 0)"
+        )
+    result = api.board_batch_subscription_config({
+        "group_id": 2,
+        "ai_filter_enabled": True,
+        "exclude_from_focus": True,
+    })
+    assert result["ok"] is True
+    assert result["updated"] == 1
+    with sqlite3.connect(db) as conn:
+        rows = dict(conn.execute(
+            "SELECT id, ai_filter_enabled || ':' || exclude_from_focus "
+            "FROM subscriptions ORDER BY id"
+        ).fetchall())
+    assert rows[3] == "0:0"
+    assert rows[2] == "1:1"
+    with pytest.raises(api.HTTPException):
+        api.board_batch_subscription_config({"group_id": 2})
+    with pytest.raises(api.HTTPException):
+        api.board_batch_subscription_config({"group_id": 2, "ai_filter_enabled": "yes"})
+
+
+def test_focus_filter_threshold_change_recomputes_events_and_hides_stale_summary(api, tmp_path):
+    db = tmp_path / "rss.db"
+    _make_db(db)
+    api._db_path = lambda: db
+    api.board_set_reading_settings({"enabled": True, "params": {"focus_min_score": 0}})
+    now = api._now_iso()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE articles SET fetched_at = ?", (now,))
+        conn.execute("UPDATE subscriptions SET ai_filter_enabled = 1 WHERE id = 2")
+        conn.execute(
+            "INSERT INTO reading_scores (article_id, group_id, content_score, total_score, "
+            "level, scored_at) VALUES (1, 2, 30, 30, 'C', ?)", (now,)
+        )
+        conn.execute(
+            "INSERT INTO reading_scores (article_id, group_id, content_score, total_score, "
+            "level, scored_at) VALUES (2, 2, 90, 90, 'S', ?)", (now,)
+        )
+        conn.execute(
+            "INSERT INTO reading_events (id, group_id, title, summary, score, "
+            "summary_report_ids, last_report_at, created_at) "
+            "VALUES (1, 2, '混合事件', '同时包含高低分报道', 90, '[1,2]', ?, ?)",
+            (now, now),
+        )
+        conn.executemany(
+            "INSERT INTO reading_event_reports(event_id, article_id, group_id, added_at) "
+            "VALUES (1, ?, 2, ?)", [(1, now), (2, now)],
+        )
+    event = api.board_focus(2)["groups"][0]["events"][0]
+    assert event["summary"] == "同时包含高低分报道"
+    assert {report["id"] for report in event["reports"]} == {1, 2}
+
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO board_config (key, value) VALUES ('reading_filter_min_score', '50')"
+        )
+    event = api.board_focus(2)["groups"][0]["events"][0]
+    assert {report["id"] for report in event["reports"]} == {2}
+    assert event["score"] == 90
+    # The stored summary used the now-filtered report, so it must not be shown.
+    assert event["summary"] == ""
+    assert event["summary_stale"] is True
+
+    # Turning the filter off makes both reports valid again; the cached summary
+    # can be shown without another model call.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM board_config WHERE key = 'reading_filter_min_score'")
+    event = api.board_focus(2)["groups"][0]["events"][0]
+    assert {report["id"] for report in event["reports"]} == {1, 2}
+    assert event["summary"] == "同时包含高低分报道"
+    assert event["summary_stale"] is False
+
+    api.board_set_reading_settings({"params": {"focus_min_score": 80}})
+    event = api.board_focus(2)["groups"][0]["events"][0]
+    assert [report["id"] for report in event["reports"]] == [2]
+    assert event["summary"] == ""
+    assert event["summary_stale"] is True

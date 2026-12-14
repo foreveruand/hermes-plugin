@@ -22,9 +22,7 @@ GLOBAL_CONFIGURABLE_FIELDS = [
     "interval",
     "ai_summary_enabled",
     "ai_filter_enabled",
-    "ai_filter_batch_enabled",
-    "ai_filter_prompt",
-    "ai_filter_ref_count",
+    "exclude_from_focus",
     "enable_proxy",
     "stop",
     "source_group_id",
@@ -47,10 +45,10 @@ class RSSSubscription:
     content_to_remove: Optional[str] = None  # regex pattern to remove from content
     max_image_number: int = 0  # 0 = unlimited
     ai_summary_enabled: bool = False  # True = aggregate in digest, False = send individually
-    # AI 主题去重过滤（订阅源级，取代原来的个人配置开关）
+    # 标题评分开关：沿用旧字段名以兼容已有数据；评分后隐藏低于阈值的文章。
     ai_filter_enabled: bool = False
-    ai_filter_prompt: Optional[str] = None  # 该订阅源的过滤提示词，留空用全局默认
-    ai_filter_ref_count: int = 0  # 参考文章数量，0 = 用全局默认
+    # 排除今日焦点：不影响标题评分、阅读、推送或每日总结。
+    exclude_from_focus: bool = False
     enable_proxy: bool = False
     stop: bool = False
     # 只控制展板是否可见；不影响抓取、推送与判重。
@@ -61,11 +59,6 @@ class RSSSubscription:
     last_fetch: Optional[datetime] = None
     etag: Optional[str] = None
     last_modified: Optional[str] = None
-    # Only release articles after a complete AI-reviewed batch.
-    ai_filter_batch_enabled: bool = False
-    # A captured drain lets an in-progress queue finish after filtering is disabled.
-    ai_filter_drain_through_id: Optional[int] = None
-    ai_filter_drain_batch_size: Optional[int] = None
 
 
 @dataclass
@@ -87,8 +80,14 @@ class RSSArticle:
     ai_filter_checked_at: Optional[datetime] = None
     # 入库时判定为跨订阅重复：指向保留文章的 id。
     duplicate_of: Optional[int] = None
-    # 0 = ordinary/legacy, 1 = pending batch review, 2 = successfully reviewed.
+    # 历史兼容：0 = ordinary/legacy, 1 = old pending batch review (released), 2 = old reviewed.
     ai_filter_batch_state: int = 0
+    # 智能阅读：文章评分（百分制）与等待状态；未评分时为 None。
+    content_score: Optional[int] = None
+    interest_score: Optional[int] = None
+    total_score: Optional[int] = None
+    reading_level: Optional[str] = None
+    reading_state: Optional[str] = None  # pending / claimed / done / unscored
 
 
 @dataclass
@@ -100,8 +99,12 @@ class RSSGroup:
     schedules: List[str] = field(default_factory=list)  # HH:MM or 5-field cron
     persona_id: Optional[str] = None
     persona_prompt: Optional[str] = None
-    # 分组总结模型覆盖：只覆盖模型名，provider/鉴权仍用插件全局配置。
+    # 已弃用：总结模型统一由 Hermes auxiliary.airss_summary 决定，仅保留列兼容。
     summary_model: Optional[str] = None
+    # 智能阅读偏好：存在 board_config 的 reading_group:<id>，不是 groups 表列。
+    # 用户可在分组策略页或 Hermes 工具里显式维护，更新后只影响后续批次。
+    reading_preference: str = ""
+    reading_preference_version: int = 0
 
 
 @dataclass

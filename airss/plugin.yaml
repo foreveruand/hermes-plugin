@@ -1,6 +1,6 @@
 name: airss
-version: "1.3.0"
-description: "RSS subscription, fetching, AI digest generation and multi-platform notification for Hermes Agent."
+version: "1.3.2"
+description: "RSS subscriptions, opt-in smart reading, daily highlights, image browsing, AI digests and multi-platform notifications for Hermes Agent."
 author: "custom"
 provides_tools:
   - rss_subscription
@@ -21,7 +21,10 @@ python_dependencies:
 config_schema:
   ai_config:
     type: object
-    description: "AI digest and filter settings"
+    description: "AI digest and smart reading settings"
+  reading_config:
+    type: object
+    description: "Smart reading scoring, filtering, and focus defaults"
   fetch_config:
     type: object
     description: "RSS fetching settings"

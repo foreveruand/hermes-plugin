@@ -6,7 +6,7 @@ import hashlib
 import logging
 import re
 import time
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .ailog import log_ai_request
 from .config import AIRSSConfig

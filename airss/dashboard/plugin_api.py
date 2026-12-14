@@ -7,7 +7,8 @@ Telegram 推送语义，改了会吞推送，展板任何接口都不碰它们�
 展板自己的已读/收藏/反馈状态只存本模块新建的 board_state 表；
 面板设置存 board_config 表。在此之外，用户明确授权展板写「配置字段」
 （2026-11-10）：subscriptions 的 GLOBAL_CONFIGURABLE_FIELDS（名称、URL、
-抓取间隔、分组、关键词、Cookies、图片上限、代理、总结开关、暂停开关）
+抓取间隔、分组、关键词、Cookies、图片上限、代理、总结开关、AI 过滤开关、
+排除焦点开关、暂停开关）
 以及 groups 的 name / persona_prompt / schedules（分组名、总结提示词与
 排期）——都是配置，不是投递状态。
 
@@ -26,10 +27,11 @@ has_gateway_subscriber 直接由它的行数判定。
 article_notes / translate_config / article_translations 与订阅的
 visible_in_panel 配置列，同样不碰 articles.is_sent / article_sent。
 
-分组级「不在全部分组展示」是展板设置，存 board_config（键 group_in_all:<id>），
-只影响聚合视图与全局计数，选中该分组时照常显示，不影响抓取与推送。
-「设置」页的全局总结提示词与全局翻译设置（目标语言 / 自动翻译 / 模型）
-同样存 board_config，翻译模型只覆盖模型名，provider 与鉴权仍由宿主决定。
+分组级「不在全部分组展示」只决定阅读入口（board_config 键 group_in_all:<id>），
+把该组移入独立图片页，不影响抓取、评分、焦点或推送。
+「设置」页的全局总结提示词、标题评分提示词与翻译设置存 board_config；
+「分组策略」页的评分提示词、个人兴趣偏好、四项攒批/过滤参数与总结配置
+复用 groups 与 board_config 的 reading_group:<id> JSON。
 面板唯一会新增 subscribers 行的是用户明确点击「绑定接收端」：与插件的
 add_subscriber 一致，先给新接收端补 article_sent 历史，再交给 Gateway
 推送，避免绑定瞬间补推整段历史。OPML 导入导出只读写 subscriptions /
@@ -38,12 +40,14 @@ groups 配置。
 
 from __future__ import annotations
 
+import base64
+import binascii
 import importlib.util
 import json
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape as _html_escape
 from pathlib import Path
 from typing import Optional
@@ -74,6 +78,7 @@ media = _load_plugin_module("media")
 jobs = _load_plugin_module("jobs")
 process_lock = _load_plugin_module("process_lock")
 schema = _load_plugin_module("schema")
+reading_config = _load_plugin_module("reading_config")
 
 
 def _job_queue():
@@ -120,12 +125,32 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, definitions: dict) -> 
                 raise
 
 
-def _ensure_board_table(conn: sqlite3.Connection) -> None:
+_SCHEMA_STATE_KEY = "airss_schema_version"
+_SCHEMA_STATE_VERSION = "2"
+
+
+def _ensure_board_table(conn: sqlite3.Connection) -> bool:
+    """初始化面板表，返回 gateway 是否已创建订阅库。"""
     conn.executescript(schema.BOARD_SCHEMA)
     for table, definitions in schema.MIGRATIONS.items():
         _ensure_columns(conn, table, definitions)
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone():
-        conn.executescript(schema.DRAIN_SCHEMA)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone():
+        return False
+    # Dashboard connects per request; only run trigger/legacy migration once per
+    # schema generation so cached pages do not drop and recreate triggers.
+    state = conn.execute(
+        "SELECT value FROM board_config WHERE key = ?", (_SCHEMA_STATE_KEY,)
+    ).fetchone()
+    if state is None or str(state[0]) != _SCHEMA_STATE_VERSION:
+        conn.executescript(schema.READING_SCHEMA)
+        conn.executescript(schema.LEGACY_FILTER_MIGRATION)
+        conn.execute(
+            "INSERT INTO board_config (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_SCHEMA_STATE_KEY, _SCHEMA_STATE_VERSION),
+        )
+        conn.commit()
+    return True
 
 
 def _get_board_config(conn: sqlite3.Connection, key: str):
@@ -157,16 +182,154 @@ def _set_board_config(conn: sqlite3.Connection, key: str, value) -> None:
 # 阅读偏好：滚动已读默认开（与旧版 localStorage 缺省值一致）。
 _READING_SCROLL_KEY = "reading_scroll_read"
 
+# 智能阅读默认值与继承规则来自 reading_config.py：dashboard 与插件必须共用
+# 同一套解析，避免列表、过滤、焦点和 Agent 工具出现不同阈值。
+_READING_DEFAULTS = dict(reading_config.READING_DEFAULTS)
+_READING_GROUP_FIELDS = reading_config.GROUP_FIELDS
+_READING_LIMITS = reading_config.READING_LIMITS
+_READING_GROUP_PREFIX = reading_config.GROUP_PREFIX
+_GLOBAL_SCORE_PROMPT_KEY = reading_config.GLOBAL_SCORE_PROMPT_KEY
+_GLOBAL_FILTER_MIN_KEY = reading_config.GLOBAL_FILTER_MIN_KEY
+_DEFAULT_SCORE_PROMPT = reading_config.DEFAULT_SCORE_PROMPT
+
+
+def _config_int(conn: sqlite3.Connection, key: str, default: int, low: int, high: int) -> int:
+    raw = _get_board_config(conn, key)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(value, high))
+
+
+def _group_reading_config(conn: sqlite3.Connection, group_id: int) -> dict:
+    return reading_config.parse_group_config(
+        _get_board_config(conn, _READING_GROUP_PREFIX + str(group_id))
+    )
+
+
+def _global_reading_params(conn: sqlite3.Connection) -> dict:
+    return {
+        key: _config_int(conn, "reading_" + key, default, *_READING_LIMITS[key])
+        for key, default in _READING_DEFAULTS.items()
+    }
+
+
+def _reading_title_settings(conn: sqlite3.Connection) -> dict:
+    raw = (_get_board_config(conn, _GLOBAL_SCORE_PROMPT_KEY) or "").strip()
+    return {
+        "prompt": raw,
+        "effective_prompt": raw or _DEFAULT_SCORE_PROMPT,
+        "prompt_source": "global" if raw else "default",
+        "default_prompt": _DEFAULT_SCORE_PROMPT,
+    }
+
+
+def _group_reading_strategy(
+    conn: sqlite3.Connection,
+    row,
+    params: dict,
+    global_prompt: str,
+    counts: dict,
+) -> dict:
+    config = _group_reading_config(conn, row["id"])
+    resolved = reading_config.resolve_group_params(params, config)
+    prompt = reading_config.resolve_score_prompt(config, global_prompt)
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "image": row["id"] in counts["image_groups"],
+        "subscription_count": counts["by_group"].get(row["id"], 0),
+        "summary_enabled_count": counts["summary"].get(row["id"], 0),
+        "filter_enabled_count": counts["filter"].get(row["id"], 0),
+        "exclude_from_focus_count": counts["exclude"].get(row["id"], 0),
+        "overrides": resolved["overrides"],
+        "effective": {**params, **resolved["effective"]},
+        "sources": resolved["sources"],
+        "preference": (
+            config.get("preference").strip()
+            if isinstance(config.get("preference"), str)
+            else ""
+        ),
+        "preference_version": int(config.get("preference_version") or 0),
+        "has_preference": bool(config.get("preference")),
+        "score_prompt": (
+            config.get("score_prompt").strip()
+            if isinstance(config.get("score_prompt"), str)
+            else ""
+        ),
+        "effective_score_prompt": prompt["effective"],
+        "score_prompt_source": prompt["source"],
+    }
+
+
+def _reading_group_counts(conn: sqlite3.Connection) -> dict:
+    by_group, summary, filter_on, exclude = {}, {}, {}, {}
+    for row in conn.execute(
+        "SELECT source_group_id, COUNT(*) AS n, "
+        "SUM(CASE WHEN ai_summary_enabled = 1 THEN 1 ELSE 0 END) AS s, "
+        "SUM(CASE WHEN ai_filter_enabled = 1 THEN 1 ELSE 0 END) AS f, "
+        "SUM(CASE WHEN exclude_from_focus = 1 THEN 1 ELSE 0 END) AS e "
+        "FROM subscriptions GROUP BY source_group_id"
+    ):
+        by_group[row["source_group_id"]] = int(row["n"] or 0)
+        summary[row["source_group_id"]] = int(row["s"] or 0)
+        filter_on[row["source_group_id"]] = int(row["f"] or 0)
+        exclude[row["source_group_id"]] = int(row["e"] or 0)
+    return {
+        "by_group": by_group,
+        "summary": summary,
+        "filter": filter_on,
+        "exclude": exclude,
+        "image_groups": set(_groups_not_in_all(conn)),
+    }
+
 
 def _default_reading_settings() -> dict:
-    return {"scroll_read": True}
+    return {
+        "scroll_read": True,
+        "enabled": False,
+        "first_enabled_at": None,
+        "candidate_since": None,
+        "model_state": "unknown",
+        "worker_seen_at": None,
+        "params": dict(_READING_DEFAULTS),
+        "title": {
+            "prompt": "",
+            "effective_prompt": _DEFAULT_SCORE_PROMPT,
+            "prompt_source": "default",
+            "default_prompt": _DEFAULT_SCORE_PROMPT,
+        },
+        "groups": [],
+    }
 
 
 def _get_reading_settings(conn: sqlite3.Connection) -> dict:
-    raw = _get_board_config(conn, _READING_SCROLL_KEY)
+    params = _global_reading_params(conn)
+    global_prompt = (_get_board_config(conn, _GLOBAL_SCORE_PROMPT_KEY) or "").strip()
+    counts = _reading_group_counts(conn)
+    groups = [
+        _group_reading_strategy(conn, row, params, global_prompt, counts)
+        for row in conn.execute("SELECT id, name FROM groups ORDER BY id")
+    ]
+    return {
+        "scroll_read": _truthy_config(conn, _READING_SCROLL_KEY, True),
+        "enabled": _truthy_config(conn, "reading_enabled", False),
+        "first_enabled_at": _get_board_config(conn, "reading_first_enabled_at"),
+        "candidate_since": _get_board_config(conn, "reading_candidate_since"),
+        "model_state": (_get_board_config(conn, "reading_model_state") or "unknown").strip(),
+        "worker_seen_at": _get_board_config(conn, "reading_worker_seen_at"),
+        "params": params,
+        "title": _reading_title_settings(conn),
+        "groups": groups,
+    }
+
+
+def _truthy_config(conn: sqlite3.Connection, key: str, default: bool) -> bool:
+    raw = _get_board_config(conn, key)
     if raw is None:
-        return _default_reading_settings()
-    return {"scroll_read": str(raw).strip().lower() not in ("0", "false", "off", "no")}
+        return default
+    return str(raw).strip().lower() not in ("0", "false", "off", "no")
 
 
 # 分组级展板选项：该分组是否出现在「全部分组」聚合视图里。
@@ -194,6 +357,49 @@ def _groups_not_in_all(conn: sqlite3.Connection) -> list:
     return hidden
 
 
+def _payload_images(payload: dict) -> bool:
+    images = payload.get("images", False)
+    if not isinstance(images, bool):
+        raise HTTPException(status_code=400, detail="images must be a boolean")
+    return images
+
+
+def _image_scope_clause(
+    image_group_ids, images: bool, column: str = "s.source_group_id"
+) -> tuple[str, list]:
+    """Return a SQL predicate that isolates one reading partition."""
+    groups = sorted({int(group_id) for group_id in (image_group_ids or [])})
+    if images:
+        if not groups:
+            return "0", []
+        placeholders = ",".join("?" for _ in groups)
+        return f"{column} IN ({placeholders})", groups
+    if not groups:
+        return "", []
+    placeholders = ",".join("?" for _ in groups)
+    return f"{column} NOT IN ({placeholders})", groups
+
+
+def _effective_filter_thresholds(conn: sqlite3.Connection) -> tuple[dict, int]:
+    fallback = _config_int(conn, _GLOBAL_FILTER_MIN_KEY, 0, 0, 100)
+    thresholds = {}
+    for key, value in conn.execute(
+        "SELECT key, value FROM board_config WHERE key LIKE ?",
+        (_READING_GROUP_PREFIX + "%",),
+    ):
+        config = reading_config.parse_group_config(value)
+        if "filter_min_score" not in config or config.get("filter_min_score") is None:
+            continue
+        try:
+            group_id = int(str(key).split(":", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        thresholds[group_id] = reading_config.clamp_int(
+            config.get("filter_min_score"), fallback, 0, 100
+        )
+    return thresholds, fallback
+
+
 # RSS 地址常带很长的查询参数（RSSHub 规则、站点筛选条件），500 字符会误伤正常订阅；
 # 数据库 TEXT 列本身没有长度限制，这里只挡住异常大的输入。
 _SUB_URL_MAX_CHARS = 8192
@@ -211,9 +417,7 @@ _SUB_CONFIG_FIELDS = (
     "interval",
     "ai_summary_enabled",
     "ai_filter_enabled",
-    "ai_filter_batch_enabled",
-    "ai_filter_prompt",
-    "ai_filter_ref_count",
+    "exclude_from_focus",
     "enable_proxy",
     "stop",
     "source_group_id",
@@ -225,45 +429,18 @@ _SUB_CONFIG_FIELDS = (
 _SUB_SELECT = (
     "id, name, url, interval, source_group_id, cookies, black_keyword, "
     "content_to_remove, max_image_number, ai_summary_enabled, "
-    "ai_filter_enabled, ai_filter_batch_enabled, ai_filter_prompt, ai_filter_ref_count, "
-    "(SELECT value FROM board_config WHERE key = 'ai_filter_batch_size') AS batch_size, "
-    "(SELECT COUNT(*) FROM articles ready WHERE ready.subscription_id = subscriptions.id "
-    "AND ready.ai_filter_batch_state = 1 AND ready.id > COALESCE(ai_filter_drain_through_id, 0) "
-    "AND reviewable_title(ready.title) AND ready.ai_filter_checked_at IS NULL) AS ready_count, "
-    "(SELECT COUNT(*) FROM articles _batch_pending "
-    "WHERE _batch_pending.subscription_id = subscriptions.id "
-    "AND _batch_pending.ai_filter_batch_state = 1) AS ai_filter_batch_pending_count, "
-    "(SELECT COUNT(*) FROM articles _batch_blank "
-    "WHERE _batch_blank.subscription_id = subscriptions.id "
-    "AND _batch_blank.ai_filter_batch_state = 1 "
-    "AND NOT reviewable_title(_batch_blank.title)) AS ai_filter_batch_untitled_count, "
-    "(SELECT COUNT(*) FROM articles _batch_retry "
-    "WHERE _batch_retry.subscription_id = subscriptions.id "
-    "AND _batch_retry.ai_filter_batch_state = 1 "
-    "AND _batch_retry.ai_filter_checked_at IS NOT NULL) AS ai_filter_batch_retry_count, "
+    "ai_filter_enabled, exclude_from_focus, "
     "enable_proxy, stop, visible_in_panel, error_count, last_fetch"
 )
 
 _BOOL_SUB_FIELDS = {
     "ai_summary_enabled",
     "ai_filter_enabled",
-    "ai_filter_batch_enabled",
+    "exclude_from_focus",
     "enable_proxy",
     "stop",
     "visible_in_panel",
 }
-
-
-def _batch_pending_reason(row: sqlite3.Row) -> str:
-    """Explain why held articles are still waiting (empty when nothing is held)."""
-    reasons = []
-    untitled = row["ai_filter_batch_untitled_count"] or 0
-    retry = row["ai_filter_batch_retry_count"] or 0
-    if untitled:
-        reasons.append(f"{untitled} 篇缺少标题，无法送审")
-    if retry:
-        reasons.append(f"{retry} 篇上次审核失败，等待重试")
-    return "；".join(reasons)
 
 
 def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
@@ -281,13 +458,7 @@ def _subscription_dict(row: sqlite3.Row, unread: int = 0) -> dict:
         "max_image_number": row["max_image_number"] or 0,
         "ai_summary_enabled": bool(row["ai_summary_enabled"]),
         "ai_filter_enabled": bool(row["ai_filter_enabled"]),
-        "ai_filter_batch_enabled": bool(row["ai_filter_batch_enabled"]),
-        "ai_filter_batch_pending_count": row["ai_filter_batch_pending_count"] or 0,
-        "ai_filter_batch_size": schema.batch_size(row["batch_size"]),
-        "ai_filter_batch_ready_count": row["ready_count"],
-        "ai_filter_batch_pending_reason": _batch_pending_reason(row),
-        "ai_filter_prompt": row["ai_filter_prompt"] or "",
-        "ai_filter_ref_count": row["ai_filter_ref_count"] or 0,
+        "exclude_from_focus": bool(row["exclude_from_focus"]),
         "enable_proxy": bool(row["enable_proxy"]),
         "stop": bool(row["stop"]),
         "visible_in_panel": bool(row["visible_in_panel"]),
@@ -306,7 +477,7 @@ def _clean_sub_value(key: str, value):
         if not isinstance(value, bool):
             bad(f"{key} must be a boolean")
         return 1 if value else 0
-    if key in ("interval", "source_group_id", "max_image_number", "ai_filter_ref_count"):
+    if key in ("interval", "source_group_id", "max_image_number"):
         if isinstance(value, bool) or value is None:
             bad(f"{key} must be an integer")
         try:
@@ -319,8 +490,6 @@ def _clean_sub_value(key: str, value):
             bad("source_group_id must be positive")
         if key == "max_image_number" and num < 0:
             bad("max_image_number must be >= 0")
-        if key == "ai_filter_ref_count" and not (0 <= num <= 1000):
-            bad("ai_filter_ref_count must be between 0 and 1000")
         return num
     if not isinstance(value, str):
         bad(f"{key} must be a string")
@@ -334,8 +503,6 @@ def _clean_sub_value(key: str, value):
         return value
     if len(value) > 10000:
         bad(f"{key} is too long (max 10000 chars)")
-    if key == "ai_filter_prompt" and len(value) > 4000:
-        bad("ai_filter_prompt is too long (max 4000 chars)")
     return value
 
 
@@ -349,20 +516,6 @@ def _get_subscription(conn: sqlite3.Connection, sub_id: int):
     return conn.execute(
         "SELECT " + _SUB_SELECT + " FROM subscriptions WHERE id = ?", (sub_id,)
     ).fetchone()
-
-
-def _current_ai_filter_batch_size(conn: sqlite3.Connection) -> int:
-    return schema.batch_size(_get_board_config(conn, "ai_filter_batch_size"))
-
-
-def _validate_ai_filter_mode(
-    conn: sqlite3.Connection, ai_filter_enabled: int, batch_enabled: int
-) -> None:
-    if ai_filter_enabled and batch_enabled and _current_ai_filter_batch_size(conn) <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="ai_filter_batch_size must be positive when AI batch filtering is enabled",
-        )
 
 
 # 与 airss/digest.py 的 DEFAULT_SYSTEM_PROMPT 保持一致（展板进程无法直接
@@ -383,20 +536,50 @@ DEFAULT_SUMMARY_PROMPT = (
 )
 
 
-def _connect() -> Optional[sqlite3.Connection]:
+def _connect(*, require_reading: bool = False) -> Optional[sqlite3.Connection]:
     """返回连接；数据库文件不存在时返回 None（调用方据此报 available:false）。"""
     path = _db_path()
     if not path.is_file():
         return None
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.create_function("reviewable_title", 1, schema.reviewable_title)
-    _ensure_board_table(conn)
+    ready = _ensure_board_table(conn)
+    # 首次抓取请求可能先于 gateway 建库，此时只有任务队列和面板表。
+    if require_reading and not ready:
+        conn.close()
+        return None
     return conn
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _reading_trigger(
+    pending: int, oldest, params: dict, now: datetime
+) -> tuple[bool, str]:
+    """与 airss/reading.py 的 should_trigger 同一口径，供状态接口展示。"""
+    if pending <= 0:
+        return False, ""
+    if pending >= params["batch_size"]:
+        return True, ""
+    oldest_dt = _parse_iso(oldest)
+    if pending < params["min_batch"] or oldest_dt is None:
+        return False, ""
+    ready_at = oldest_dt + timedelta(hours=params["max_wait_hours"])
+    return now >= ready_at, ready_at.isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -408,10 +591,22 @@ _ITEM_COLUMNS = """
     a.fetched_at, a.is_sent, a.ai_filter_result,
     a.duplicate_of,
     s.name AS subscription_name, s.source_group_id AS group_id,
+    s.ai_filter_enabled AS sub_ai_filter_enabled,
+    s.exclude_from_focus AS sub_exclude_from_focus,
     bs.read_at AS board_read_at, bs.feedback AS board_feedback,
     bs.starred AS board_starred,
     ac.image_url AS cover_image, ac.status AS cover_status,
     ac.embed_url AS cover_embed,
+    rs.content_score AS reading_content,
+    rs.interest_score AS reading_interest,
+    rs.total_score AS reading_total,
+    rs.level AS reading_level,
+    rs.reason AS reading_reason,
+    (rs.article_id IS NULL AND bs.read_at IS NULL AND a.duplicate_of IS NULL
+     AND a.title IS NOT NULL AND TRIM(a.title) != ''
+     AND COALESCE(a.ai_filter_result, 0) = 0 AND s.visible_in_panel = 1
+     AND (SELECT value FROM board_config WHERE key = 'reading_enabled') = '1'
+     AND a.fetched_at >= (SELECT value FROM board_config WHERE key = 'reading_candidate_since')) AS reading_waiting,
     EXISTS(SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) AS delivered
 """
 
@@ -420,13 +615,14 @@ FROM articles a
 JOIN subscriptions s ON s.id = a.subscription_id
 LEFT JOIN board_state bs ON bs.article_id = a.id
 LEFT JOIN article_covers ac ON ac.article_id = a.id
+LEFT JOIN reading_scores rs ON rs.article_id = a.id AND rs.group_id = s.source_group_id
 """
 
 
 def _require_article(conn: sqlite3.Connection, article_id: int, *, content: bool = False) -> sqlite3.Row:
     columns = "id, content" if content else "id"
     row = conn.execute(
-        f"SELECT {columns} FROM articles WHERE id = ? AND ai_filter_batch_state != 1",
+        f"SELECT {columns} FROM articles WHERE id = ?",
         (article_id,),
     ).fetchone()
     if row is None:
@@ -434,7 +630,12 @@ def _require_article(conn: sqlite3.Connection, article_id: int, *, content: bool
     return row
 
 
-def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
+def _row_to_item(
+    row: sqlite3.Row,
+    image_urls: list,
+    filter_thresholds: Optional[dict] = None,
+    filter_fallback: int = 0,
+) -> dict:
     keys = row.keys()
     link = row["link"] or ""
     # 已知视频站由链接直接得到播放器；有的站（如 YouTube）连缩略图也能直接拼。
@@ -446,6 +647,26 @@ def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
         image = known_thumb
     cover_status = row["cover_status"] if "cover_status" in keys else None
     cached_embed = row["cover_embed"] if "cover_embed" in keys else None
+    total = row["reading_total"] if "reading_total" in keys else None
+    if total is not None:
+        reading_state = "scored"
+    elif "reading_waiting" in keys and row["reading_waiting"] and not row["delivered"]:
+        reading_state = "pending"
+    else:
+        reading_state = "old"
+    level = row["reading_level"] if "reading_level" in keys else None
+    reason = row["reading_reason"] if "reading_reason" in keys else ""
+    group_id = row["group_id"] if "group_id" in keys else None
+    thresholds = filter_thresholds or {}
+    threshold = int(thresholds.get(group_id, filter_fallback))
+    historical = (row["ai_filter_result"] if "ai_filter_result" in keys else None) == 1
+    score_filtered = bool(
+        "sub_ai_filter_enabled" in keys
+        and row["sub_ai_filter_enabled"]
+        and total is not None
+        and int(total) < threshold
+    )
+    filter_kind = "ai" if historical else ("score" if score_filtered else None)
     return {
         "id": row["id"],
         "title": row["title"] or "",
@@ -472,46 +693,89 @@ def _row_to_item(row: sqlite3.Row, image_urls: list) -> dict:
         or (bool(row["delivered"]) if "delivered" in keys else False),
         "feedback": row["board_feedback"] if row["board_feedback"] is not None else 0,
         "starred": bool(row["board_starred"]) if "board_starred" in keys and row["board_starred"] is not None else False,
+        # 未评分文章区分等待分析与无补算计划的旧文。
+        "content_score": row["reading_content"] if "reading_content" in keys else None,
+        "interest_score": row["reading_interest"] if "reading_interest" in keys else None,
+        "total_score": total,
+        "level": level,
+        "reason": reason or "",
+        "reading_state": reading_state,
+        "filter_kind": filter_kind,
+        "filter_threshold": threshold,
+        "filter_reason": (
+            "历史 AI 过滤（主题重复）"
+            if filter_kind == "ai"
+            else (reason or "综合评分低于过滤阈值")
+            if filter_kind == "score"
+            else ""
+        ),
     }
 
 
 def _filter_clauses(
-    view, group_id, subscription_id, q, include_hidden: bool = False, exclude_groups=()
+    view,
+    group_id,
+    subscription_id,
+    q,
+    include_hidden: bool = False,
+    exclude_groups=(),
+    images: bool = False,
+    filter_thresholds: Optional[dict] = None,
+    filter_fallback: int = 0,
 ):
+    """分区与分组、源、关键词取交集；显式指定源也不能跨区。
+
+    普通列表（未读/全部）统一应用当前评分过滤，收藏保留用户主动保存的条目；
+    「已过滤」是历史 AI 过滤与当前低分过滤的并集。
+    """
     clauses, params = [], []
-    # State 1 has not been AI-reviewed yet. It is hidden in every listing regardless
-    # of view, including filtered/search results; state 0 and released state 2 retain
-    # the pre-batch behavior.
-    clauses.append("a.ai_filter_batch_state != 1")
     # 跨订阅重复的文章只在详情里可见，所有列表（含已过滤）都不显示。
     clauses.append("a.duplicate_of IS NULL")
+    thresholds = filter_thresholds or {}
+    if view == "filtered":
+        score_clause, score_params = reading_config.score_filtered_sql(
+            group_expr="s.source_group_id",
+            score_expr="rs.total_score",
+            enabled_expr="s.ai_filter_enabled",
+            thresholds=thresholds,
+            fallback=filter_fallback,
+        )
+        clauses.append(f"(COALESCE(a.ai_filter_result, 0) = 1 OR {score_clause})")
+        params.extend(score_params)
+    elif view == "starred":
+        # 收藏是用户主动保存的条目，不因后来评分变低而消失。
+        clauses.append("bs.starred = 1")
+    else:
+        clauses.append("COALESCE(a.ai_filter_result, 0) = 0")
+        score_clause, score_params = reading_config.not_score_filtered_sql(
+            group_expr="s.source_group_id",
+            score_expr="rs.total_score",
+            enabled_expr="s.ai_filter_enabled",
+            thresholds=thresholds,
+            fallback=filter_fallback,
+        )
+        clauses.append(score_clause)
+        params.extend(score_params)
     if view == "unread":
         clauses.append("bs.read_at IS NULL")
-        # 被 AI 判定重复（过滤）的文章不算未读。
-        clauses.append("(a.ai_filter_result IS NULL OR a.ai_filter_result = 0)")
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
         )
-    elif view == "starred":
-        clauses.append("bs.starred = 1")
-    elif view == "filtered":
-        # ai_filter_result = 1 表示被 AI 判定为重复（被过滤），见 set_article_ai_filter_results。
-        clauses.append("a.ai_filter_result = 1")
-    # view == "all" 不加状态条件
+    # view == "all" 不加阅读状态条件
     # 面板视图默认隐藏 visible_in_panel=0 的订阅；订阅管理/调试可传 include_hidden。
     if not include_hidden:
         clauses.append("s.visible_in_panel = 1")
+
+    partition, ids = _image_scope_clause(exclude_groups, images)
+    if partition:
+        clauses.append(partition)
+        params.extend(ids)
     if subscription_id is not None:
         clauses.append("a.subscription_id = ?")
         params.append(subscription_id)
     if group_id is not None:
         clauses.append("s.source_group_id = ?")
         params.append(group_id)
-    elif subscription_id is None and exclude_groups:
-        # 分组级「不在全部分组展示」只作用于聚合视图；明确选中分组或订阅时照常显示。
-        placeholders = ",".join("?" for _ in exclude_groups)
-        clauses.append("s.source_group_id NOT IN (" + placeholders + ")")
-        params.extend(int(g) for g in exclude_groups)
     if q:
         clauses.append("(a.title LIKE ? OR a.author LIKE ?)")
         like = "%" + q + "%"
@@ -524,7 +788,7 @@ def _filter_clauses(
 # ---------------------------------------------------------------------------
 
 @router.get("/board/meta")
-def board_meta():
+def board_meta(images: bool = False):
     conn = _connect()
     if conn is None:
         return {
@@ -533,76 +797,92 @@ def board_meta():
             "counts": {"total": 0, "unread": 0, "starred": 0, "filtered": 0},
             "groups": [],
             "subscriptions": [],
+            "reading_groups": [],
+            "reading_subscriptions": [],
             "reading": _default_reading_settings(),
         }
     try:
-        # 聚合视图（全部分组）不统计被设为「不在全部分组展示」的分组；
-        # 分组 chip 自己的未读数仍然完整统计。
+        # Counts follow the requested reading partition, while the metadata arrays
+        # below remain complete for subscription/group management.
+        conn.execute("BEGIN")
         excluded = _groups_not_in_all(conn)
-        excl_sql, excl_params = "", []
-        if excluded:
-            excl_sql = " AND s.source_group_id NOT IN (" + ",".join(
-                "?" for _ in excluded
-            ) + ")"
-            excl_params = list(excluded)
+        scope_clause, scope_params = _image_scope_clause(excluded, images)
+        scope_sql = " AND " + scope_clause if scope_clause else ""
+        thresholds, filter_fallback = _effective_filter_thresholds(conn)
+        normal_filter, normal_params = reading_config.not_score_filtered_sql(
+            group_expr="s.source_group_id",
+            score_expr="rs.total_score",
+            enabled_expr="s.ai_filter_enabled",
+            thresholds=thresholds,
+            fallback=filter_fallback,
+        )
+        filtered_filter, filtered_params = reading_config.score_filtered_sql(
+            group_expr="s.source_group_id",
+            score_expr="rs.total_score",
+            enabled_expr="s.ai_filter_enabled",
+            thresholds=thresholds,
+            fallback=filter_fallback,
+        )
+        base_from = (
+            "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
+            "LEFT JOIN reading_scores rs ON rs.article_id = a.id "
+            "AND rs.group_id = s.source_group_id "
+        )
+        normal = (
+            "COALESCE(a.ai_filter_result, 0) = 0 AND " + normal_filter
+        )
         total = conn.execute(
-            "SELECT COUNT(*) FROM articles a "
-            "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE s.visible_in_panel = 1 AND a.ai_filter_batch_state != 1 "
-            "AND a.duplicate_of IS NULL" + excl_sql,
-            excl_params,
+            "SELECT COUNT(*) " + base_from +
+            "WHERE s.visible_in_panel = 1 AND a.duplicate_of IS NULL AND " +
+            normal + scope_sql,
+            [*normal_params, *scope_params],
         ).fetchone()[0]
         unread = conn.execute(
-            "SELECT COUNT(*) FROM articles a "
-            "JOIN subscriptions s ON s.id = a.subscription_id "
+            "SELECT COUNT(*) " + base_from +
             "LEFT JOIN board_state bs ON bs.article_id = a.id "
             "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-            "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-            "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
-            + excl_sql,
-            excl_params,
+            "AND a.duplicate_of IS NULL AND " + normal +
+            " AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
+            + scope_sql,
+            [*normal_params, *scope_params],
         ).fetchone()[0]
         starred = conn.execute(
             "SELECT COUNT(*) FROM board_state bs "
             "JOIN articles a ON a.id = bs.article_id "
             "JOIN subscriptions s ON s.id = a.subscription_id "
             "WHERE bs.starred = 1 AND s.visible_in_panel = 1 "
-            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL" + excl_sql,
-            excl_params,
+            "AND a.duplicate_of IS NULL" + scope_sql,
+            scope_params,
         ).fetchone()[0]
         filtered = conn.execute(
-            "SELECT COUNT(*) FROM articles a "
-            "JOIN subscriptions s ON s.id = a.subscription_id "
-            "WHERE a.ai_filter_result = 1 AND s.visible_in_panel = 1 "
-            "AND a.ai_filter_batch_state != 1 "
-            "AND a.duplicate_of IS NULL" + excl_sql,
-            excl_params,
+            "SELECT COUNT(*) " + base_from +
+            "WHERE s.visible_in_panel = 1 AND a.duplicate_of IS NULL AND "
+            "(COALESCE(a.ai_filter_result, 0) = 1 OR " + filtered_filter + ")"
+            + scope_sql,
+            [*filtered_params, *scope_params],
         ).fetchone()[0]
         unread_by_sub = {
             r[0]: r[1]
             for r in conn.execute(
-                "SELECT a.subscription_id, COUNT(*) FROM articles a "
-                "JOIN subscriptions s ON s.id = a.subscription_id "
+                "SELECT a.subscription_id, COUNT(*) " + base_from +
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-                "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
-                "GROUP BY a.subscription_id"
+                "AND a.duplicate_of IS NULL AND " + normal +
+                " AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
+                "GROUP BY a.subscription_id",
+                normal_params,
             )
         }
         unread_by_group = {
             r[0]: r[1]
             for r in conn.execute(
-                "SELECT s.source_group_id, COUNT(*) FROM articles a "
-                "JOIN subscriptions s ON s.id = a.subscription_id "
+                "SELECT s.source_group_id, COUNT(*) " + base_from +
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-                "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
-                "GROUP BY s.source_group_id"
+                "AND a.duplicate_of IS NULL AND " + normal +
+                " AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id) "
+                "GROUP BY s.source_group_id",
+                normal_params,
             )
         }
         groups = []
@@ -617,6 +897,7 @@ def board_meta():
                     "has_persona_prompt": bool((r["persona_prompt"] or "").strip()),
                     "unread": unread_by_group.get(r["id"], 0),
                     "in_all": r["id"] not in excluded,
+                    "image": r["id"] in excluded,
                 }
             )
         subscriptions = [
@@ -624,6 +905,15 @@ def board_meta():
             for r in conn.execute(
                 "SELECT " + _SUB_SELECT + " FROM subscriptions ORDER BY id"
             )
+        ]
+        image_group_set = set(excluded)
+        reading_groups = [
+            group for group in groups if bool(group["image"]) is images
+        ]
+        reading_subscriptions = [
+            sub for sub in subscriptions
+            if sub["visible_in_panel"]
+            and (sub["source_group_id"] in image_group_set) is images
         ]
         return {
             "available": True,
@@ -635,6 +925,8 @@ def board_meta():
             },
             "groups": groups,
             "subscriptions": subscriptions,
+            "reading_groups": reading_groups,
+            "reading_subscriptions": reading_subscriptions,
             "reading": _get_reading_settings(conn),
         }
     except sqlite3.Error as exc:
@@ -644,6 +936,8 @@ def board_meta():
             "counts": {"total": 0, "unread": 0, "starred": 0, "filtered": 0},
             "groups": [],
             "subscriptions": [],
+            "reading_groups": [],
+            "reading_subscriptions": [],
             "reading": _default_reading_settings(),
         }
     finally:
@@ -691,6 +985,215 @@ def board_fetch_status():
         conn.close()
 
 
+def _reading_status(conn, reading):
+    # 已读与推送可以出现在两轮调度之间，状态不能只看队列表。
+    pending = {row["group_id"]: row for row in conn.execute("""
+        SELECT q.group_id, COUNT(*) AS n, MIN(q.eligible_at) AS oldest
+        FROM reading_queue q JOIN articles a ON a.id = q.article_id
+        JOIN subscriptions s ON s.id = a.subscription_id AND s.source_group_id = q.group_id
+        LEFT JOIN board_state b ON b.article_id = a.id
+        WHERE q.state IN ('pending', 'claimed') AND s.visible_in_panel = 1
+          AND a.duplicate_of IS NULL AND COALESCE(a.ai_filter_result, 0) = 0
+          AND b.read_at IS NULL AND NOT EXISTS (SELECT 1 FROM article_sent x WHERE x.article_id = a.id)
+        GROUP BY q.group_id
+    """)}
+    now = datetime.now(timezone.utc)
+    groups = []
+    for group in reading["groups"]:
+        stat = pending.get(group["id"])
+        count = stat["n"] if stat else 0
+        oldest = stat["oldest"] if stat else None
+        ready, trigger_at = _reading_trigger(count, oldest, group["effective"], now)
+        groups.append({
+            "id": group["id"], "name": group["name"], "pending": count,
+            "oldest": oldest, "triggered": ready, "trigger_at": trigger_at,
+            **{key: group["effective"][key] for key in _READING_GROUP_FIELDS},
+        })
+    return {
+        "available": True, "groups": groups, "pending": sum(g["pending"] for g in groups),
+        **{key: reading[key] for key in ("enabled", "model_state", "worker_seen_at", "scroll_read")},
+    }
+
+
+@router.get("/board/reading/status")
+def board_reading_status():
+    conn = _connect(require_reading=True)
+    if conn is None:
+        return {"available": False, "enabled": False, "groups": [], "pending": 0}
+    try:
+        conn.execute("BEGIN")
+        return _reading_status(conn, _get_reading_settings(conn))
+    finally:
+        conn.close()
+
+
+@router.get("/board/focus")
+def board_focus(group_id: Optional[int] = None):
+    """按最新报道滚动 24 小时。原报道保留，已读仅改变折叠状态。"""
+    conn = _connect(require_reading=True)
+    if conn is None:
+        return {"available": False, "enabled": False, "groups": [], "pending": 0}
+    try:
+        conn.execute("BEGIN")
+        reading = _get_reading_settings(conn)
+        result = _reading_status(conn, reading)
+        groups = {g["id"]: dict(g, events=[]) for g in result["groups"]
+                  if group_id is None or g["id"] == group_id}
+        result["groups"] = list(groups.values())
+        result["pending"] = sum(group["pending"] for group in groups.values())
+        if not reading["enabled"] or not groups:
+            return result
+        since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        # 有效报道按当前评分过滤/排除焦点重算事件分数与概况有效性；
+        # 旧概况引用了已失效报道时先隐藏，等调度器重新生成。
+        group_ids = list(groups)
+        placeholders = ",".join("?" for _ in group_ids)
+        event_rows = conn.execute(
+            f"SELECT id, group_id, title, summary, score, summary_version, "
+            f"summary_report_ids, first_seen_at, last_report_at FROM reading_events "
+            f"WHERE group_id IN ({placeholders}) AND last_report_at >= ? "
+            f"ORDER BY score DESC, last_report_at DESC, id DESC",
+            [*group_ids, since],
+        ).fetchall()
+        if not event_rows:
+            return result
+        event_ids = [int(row["id"]) for row in event_rows]
+        id_ph = ",".join("?" for _ in event_ids)
+        thresholds = {
+            group["id"]: int(group["effective"]["filter_min_score"])
+            for group in reading["groups"]
+        }
+        rows = conn.execute(
+            "SELECT " + _ITEM_COLUMNS + ", a.image_urls, "
+            "(a.content IS NOT NULL AND TRIM(a.content) != '') AS has_content, "
+            "er.event_id, e.group_id AS event_group_id, e.title AS event_title, "
+            "e.summary AS event_summary, e.summary_version AS event_summary_version, "
+            "e.summary_report_ids AS event_summary_report_ids, "
+            "s.visible_in_panel AS sub_visible, s.exclude_from_focus AS sub_exclude "
+            + _ITEM_FROM +
+            " JOIN reading_event_reports er "
+            "ON er.article_id = a.id AND er.group_id = s.source_group_id "
+            "JOIN reading_events e ON e.id = er.event_id AND e.group_id = er.group_id "
+            f"WHERE er.event_id IN ({id_ph}) "
+            "ORDER BY a.fetched_at DESC, a.id DESC",
+            event_ids,
+        ).fetchall()
+        events = {int(row["id"]): row for row in event_rows}
+        items_by_event = {}
+        invalid_by_event = {}
+        for row in rows:
+            event_id = int(row["event_id"])
+            threshold = thresholds.get(int(row["event_group_id"]), 0)
+            total = row["reading_total"]
+            valid = (
+                bool(row["sub_visible"])
+                and not bool(row["sub_exclude"])
+                and int(row["ai_filter_result"] or 0) == 0
+                and row["duplicate_of"] is None
+                and total is not None
+                and int(total) >= int(reading["params"]["focus_min_score"])
+                and not (row["sub_ai_filter_enabled"] and int(total) < threshold)
+            )
+            if not valid:
+                invalid_by_event.setdefault(event_id, []).append(int(row["id"]))
+                continue
+            item = _row_to_item(
+                row, media.parse_image_urls(row["image_urls"]),
+                thresholds, reading["params"]["filter_min_score"],
+            )
+            items_by_event.setdefault(event_id, []).append(item)
+        built = []
+        for event_id, items in items_by_event.items():
+            meta = events.get(event_id)
+            if meta is None or not items:
+                continue
+            items.sort(key=lambda item: (item["fetched_at"] or "", item["id"]), reverse=True)
+            score = max(int(item["total_score"]) for item in items) if all(
+                item["total_score"] is not None for item in items
+            ) else int(meta["score"] or 0)
+            if score < int(reading["params"]["focus_min_score"]):
+                continue
+            valid_ids = {item["id"] for item in items}
+            summary_ids = []
+            try:
+                raw_ids = json.loads(meta["summary_report_ids"] or "[]")
+                if isinstance(raw_ids, list):
+                    summary_ids = [int(i) for i in raw_ids if type(i) is int]
+            except (TypeError, ValueError):
+                pass
+            title = meta["title"] or ""
+            summary = meta["summary"] or ""
+            stale = False
+            top_item = max(
+                items,
+                key=lambda item: (
+                    item["total_score"] or 0, item["fetched_at"] or "", item["id"]
+                ),
+            )
+            if summary.strip():
+                source_ids = set(summary_ids) if summary_ids else (
+                    set(valid_ids) | set(invalid_by_event.get(event_id, []))
+                )
+                if not source_ids.issubset(valid_ids):
+                    summary = ""
+                    stale = True
+                    title = top_item["title"] or title
+            else:
+                # 失活的概况会同时清空 title 来源；不要继续展示旧标题。
+                title = top_item["title"] or title
+                stale = True
+            source_names = {
+                item["subscription_name"]
+                for item in items
+                if item["subscription_name"]
+            }
+            fetched = [item["fetched_at"] for item in items if item["fetched_at"]]
+            first_seen = min(fetched) if fetched else meta["first_seen_at"]
+            last_report = max(fetched) if fetched else meta["last_report_at"]
+            if not last_report or last_report < since:
+                continue
+            built.append({
+                "id": event_id,
+                "group_id": int(meta["group_id"]),
+                "title": title,
+                "summary": summary,
+                "score": score,
+                "summary_version": int(meta["summary_version"] or 0),
+                "summary_stale": stale,
+                "first_seen_at": first_seen,
+                "last_report_at": last_report,
+                "reports": items,
+                "report_ids": [item["id"] for item in items],
+                "unread_count": sum(1 for item in items if not item["read"]),
+                "sources": sorted(source_names),
+            })
+        if not built:
+            return result
+        built.sort(key=lambda event: (event["score"], event["last_report_at"], event["id"]), reverse=True)
+        duplicate_sources = {}
+        for row in conn.execute(
+            "SELECT DISTINCT er.event_id, s.name FROM reading_event_reports er "
+            "JOIN articles d ON d.duplicate_of = er.article_id "
+            "JOIN subscriptions s ON s.id = d.subscription_id AND s.source_group_id = er.group_id "
+            "WHERE er.event_id IN (" + ",".join("?" for _ in event_ids) + ") "
+            "AND s.visible_in_panel = 1 AND COALESCE(s.exclude_from_focus, 0) = 0",
+            event_ids,
+        ):
+            duplicate_sources.setdefault(int(row["event_id"]), set()).add(row["name"])
+        for event in built:
+            extra = duplicate_sources.get(event["id"], set())
+            if extra:
+                event["sources"] = sorted(set(event["sources"]) | extra)
+            group = groups.get(event["group_id"])
+            if group is None:
+                continue
+            if len(group["events"]) < int(reading["params"]["focus_max_events"]):
+                group["events"].append(event)
+        return result
+    finally:
+        conn.close()
+
+
 @router.get("/board/items")
 def board_items(
     view: str = "unread",
@@ -703,27 +1206,42 @@ def board_items(
     cursor_fetched_at: str = "",
     cursor_id: Optional[int] = None,
     include_hidden: bool = False,
+    images: bool = False,
+    smart_cursor: str = "",
+    smart_version: Optional[int] = None,
 ):
     conn = _connect()
     if conn is None:
         return {"available": False, "items": [], "total": 0}
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
-    sort = sort if sort in ("newest", "oldest") else "newest"
-    order = "ASC" if sort == "oldest" else "DESC"
+    sort = sort if sort in ("newest", "oldest", "smart") else "newest"
+    conn.execute("BEGIN")
+    image_groups = _groups_not_in_all(conn)
+    filter_thresholds, filter_fallback = _effective_filter_thresholds(conn)
     clauses, params = _filter_clauses(
         view,
         group_id,
         subscription_id,
         q,
         include_hidden=include_hidden,
-        exclude_groups=_groups_not_in_all(conn),
+        exclude_groups=image_groups,
+        images=images,
+        filter_thresholds=filter_thresholds,
+        filter_fallback=filter_fallback,
     )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     try:
         total = conn.execute(
             "SELECT COUNT(*) " + _ITEM_FROM + where, params
         ).fetchone()[0]
+        if sort == "smart":
+            return _smart_items(
+                conn, where, params, total, limit, offset,
+                smart_cursor, smart_version,
+                filter_thresholds, filter_fallback,
+            )
+        order = "ASC" if sort == "oldest" else "DESC"
         # 边读边标已读会让 OFFSET 分页跳动（未读集合在缩小），所以翻页优先用
         # (fetched_at, id) 游标；拿不到游标（fetched_at 为空）才退回 offset。
         row_clauses = list(clauses)
@@ -752,7 +1270,12 @@ def board_items(
             row_params + [limit, offset],
         ).fetchall()
         items = [
-            _row_to_item(r, media.parse_image_urls(r["image_urls"]))
+            _row_to_item(
+                r,
+                media.parse_image_urls(r["image_urls"]),
+                filter_thresholds,
+                filter_fallback,
+            )
             for r in rows
         ]
         return {
@@ -768,12 +1291,94 @@ def board_items(
         conn.close()
 
 
-def _article_brief(conn: sqlite3.Connection, article_id: int) -> Optional[dict]:
+def _smart_items(conn, where, params, total, limit, offset, smart_cursor, smart_version,
+                 filter_thresholds=None, filter_fallback=0):
+    """版本之后的评分在此轮阅读中仍视为待分析。-1 排在所有百分制分数之后。"""
+    cursor = _decode_smart_cursor(smart_cursor) if smart_cursor else None
+    version = int(_get_board_config(conn, "reading_scores_version") or 0)
+    if cursor:
+        version = cursor["version"]
+    elif smart_version is not None:
+        # 多端同步从第一页重取已读状态，但只在用户主动刷新时应用新评分。
+        version = max(0, min(version, smart_version))
+    score = "CASE WHEN rs.version <= ? THEN rs.total_score ELSE -1 END"
+    inner = (
+        "SELECT " + _ITEM_COLUMNS + ", a.image_urls, "
+        "(a.content IS NOT NULL AND TRIM(a.content) != '') AS has_content, "
+        + score + " AS sort_score " + _ITEM_FROM + where
+    )
+    page = ""
+    args = [version, *params]
+    if cursor:
+        page = " WHERE (sort_score, COALESCE(fetched_at, ''), id) < (?, ?, ?)"
+        args.extend([cursor["score"], cursor["fetched_at"], cursor["id"]])
+        offset = 0
+    rows = conn.execute(
+        "SELECT * FROM (" + inner + ")" + page
+        + " ORDER BY sort_score DESC, COALESCE(fetched_at, '') DESC, id DESC LIMIT ? OFFSET ?",
+        [*args, limit + 1, offset],
+    ).fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = _row_to_item(
+            row,
+            media.parse_image_urls(row["image_urls"]),
+            filter_thresholds,
+            filter_fallback,
+        )
+        if row["sort_score"] == -1 and item["reading_state"] == "scored":
+            item.update(content_score=None, interest_score=None, total_score=None,
+                        level=None, reason="", reading_state="pending")
+        items.append(item)
+    next_cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        next_cursor = _encode_smart_cursor({
+            "version": version, "score": last["sort_score"],
+            "fetched_at": last["fetched_at"] or "", "id": last["id"],
+        })
+    return {
+        "available": True, "items": items, "total": total, "sort": "smart",
+        "version": version, "cursor_used": bool(cursor), "next_smart_cursor": next_cursor,
+    }
+
+
+def _encode_smart_cursor(data: dict) -> str:
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "s1." + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_smart_cursor(cursor: str) -> dict:
+    if not isinstance(cursor, str) or len(cursor) > 1024 or not cursor.startswith("s1."):
+        raise HTTPException(status_code=400, detail="invalid smart_cursor")
+    encoded = cursor[3:]
+    try:
+        raw = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+        data = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="invalid smart_cursor")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="invalid smart_cursor")
+    if (type(data.get("version")) is not int or not 0 <= data["version"] < 2**63
+            or type(data.get("id")) is not int or not 0 < data["id"] < 2**63
+            or type(data.get("score")) is not int or not -1 <= data["score"] <= 100
+            or not isinstance(data.get("fetched_at"), str) or len(data["fetched_at"]) > 128):
+        raise HTTPException(status_code=400, detail="invalid smart_cursor")
+    return data
+
+
+def _article_brief(
+    conn: sqlite3.Connection, article_id: int, images: bool = False
+) -> Optional[dict]:
+    scope_sql, scope_params = _image_scope_clause(_groups_not_in_all(conn), images)
     row = conn.execute(
         "SELECT a.id, a.title, a.link, a.published_at, s.name AS subscription_name "
         "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
-        "WHERE a.id = ? AND a.ai_filter_batch_state != 1",
-        (article_id,),
+        "WHERE a.id = ? AND s.visible_in_panel = 1"
+        + (" AND " + scope_sql if scope_sql else ""),
+        [article_id, *scope_params],
     ).fetchone()
     if row is None:
         return None
@@ -786,14 +1391,25 @@ def _article_brief(conn: sqlite3.Connection, article_id: int) -> Optional[dict]:
     }
 
 
-def _article_duplicates(conn: sqlite3.Connection, article_id: int) -> list:
-    """返回被标记为这篇文章重复的其他来源。"""
+def _article_duplicates(
+    conn: sqlite3.Connection, article_id: int, images: bool = False
+) -> list:
+    """返回被标记为这篇文章重复的其他来源。
+
+    详情关联来源也遵守图片分区：普通文章只列普通分组来源，图片文章只列图片
+    分组来源，避免把图片混回普通阅读页。
+    """
+    scope, scope_params = _image_scope_clause(_groups_not_in_all(conn), images)
+    scope_sql = " AND " + scope if scope else ""
     rows = conn.execute(
         "SELECT a.id, a.title, a.link, a.published_at, a.subscription_id, "
         "s.name AS subscription_name "
         "FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
-        "WHERE a.duplicate_of = ? AND a.ai_filter_batch_state != 1 ORDER BY a.id",
-        (article_id,),
+        "WHERE a.duplicate_of = ? "
+        "AND s.visible_in_panel = 1"
+        + scope_sql
+        + " ORDER BY a.id",
+        [article_id, *scope_params],
     ).fetchall()
     return [
         {
@@ -809,27 +1425,35 @@ def _article_duplicates(conn: sqlite3.Connection, article_id: int) -> list:
 
 
 @router.get("/board/items/{item_id}")
-def board_item_detail(item_id: int):
+def board_item_detail(
+    item_id: int, images: bool = False
+):
     conn = _connect()
     if conn is None:
         return {"available": False}
     try:
+        conn.execute("BEGIN")
+        scope_sql, scope_params = _image_scope_clause(_groups_not_in_all(conn), images)
         row = conn.execute(
             "SELECT " + _ITEM_COLUMNS + ", a.image_urls, a.content, 1 AS has_content "
-            + _ITEM_FROM + " WHERE a.id = ? AND a.ai_filter_batch_state != 1",
-            (item_id,),
+            + _ITEM_FROM + " WHERE a.id = ? "
+            + (" AND " + scope_sql if scope_sql else ""),
+            [item_id, *scope_params],
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="article not found")
         image_urls = media.parse_image_urls(row["image_urls"])
-        item = _row_to_item(row, image_urls)
+        thresholds, fallback = _effective_filter_thresholds(conn)
+        item = _row_to_item(row, image_urls, thresholds, fallback)
         item["has_content"] = bool(row["content"] and str(row["content"]).strip())
         item["content"] = media.sanitize_html(row["content"])
         item["image_urls"] = image_urls
         # 重复文章来源只在这里露出来，列表本身不显示重复。
-        item["duplicates"] = _article_duplicates(conn, item_id)
+        item["duplicates"] = _article_duplicates(conn, item_id, images)
         if item.get("duplicate_of"):
-            item["duplicate_of_article"] = _article_brief(conn, int(item["duplicate_of"]))
+            item["duplicate_of_article"] = _article_brief(
+                conn, int(item["duplicate_of"]), images
+            )
         item["available"] = True
         return item
     finally:
@@ -846,7 +1470,7 @@ def board_item_cover(item_id: int):
         row = conn.execute(
             "SELECT a.link, ac.image_url, ac.status, ac.embed_url "
             "FROM articles a LEFT JOIN article_covers ac ON ac.article_id = a.id "
-            "WHERE a.id = ? AND a.ai_filter_batch_state != 1",
+            "WHERE a.id = ?",
             (item_id,),
         ).fetchone()
         if row is None:
@@ -928,11 +1552,15 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
 
     只写 board_state.read_at，不出现在展板的隐藏订阅不在范围内。
     """
-    payload = payload or {}
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
     subscription_id = payload.get("subscription_id")
     group_id = payload.get("group_id")
     view = payload.get("view") or "all"
     q = payload.get("q") or ""
+    images = _payload_images(payload)
     if view not in ("unread", "all", "starred", "filtered"):
         raise HTTPException(
             status_code=400, detail="view must be unread, all, starred or filtered"
@@ -941,13 +1569,18 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
     if conn is None:
         return {"ok": False, "available": False, "marked": 0, "remaining_unread": 0}
     try:
+        conn.execute("BEGIN IMMEDIATE")
         excluded = _groups_not_in_all(conn)
+        filter_thresholds, filter_fallback = _effective_filter_thresholds(conn)
         clauses, params = _filter_clauses(
             view,
             group_id,
             subscription_id,
             q,
             exclude_groups=excluded,
+            images=images,
+            filter_thresholds=filter_thresholds,
+            filter_fallback=filter_fallback,
         )
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         id_query = "SELECT a.id " + _ITEM_FROM + where
@@ -968,22 +1601,20 @@ def board_read_all(payload: Optional[dict] = Body(default=None)):
         )
         marked += cur.rowcount or 0
         conn.commit()
+        remaining_clauses, remaining_params = _filter_clauses(
+            "unread",
+            group_id,
+            subscription_id,
+            q,
+            exclude_groups=excluded,
+            images=images,
+            filter_thresholds=filter_thresholds,
+            filter_fallback=filter_fallback,
+        )
+        remaining_where = " WHERE " + " AND ".join(remaining_clauses)
         remaining = conn.execute(
-            "SELECT COUNT(*) FROM articles a "
-            "JOIN subscriptions s ON s.id = a.subscription_id "
-            "LEFT JOIN board_state bs ON bs.article_id = a.id "
-            "WHERE s.visible_in_panel = 1 AND bs.read_at IS NULL "
-            "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-            "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-            "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
-            + (
-                " AND s.source_group_id NOT IN ("
-                + ",".join("?" for _ in excluded)
-                + ")"
-                if excluded
-                else ""
-            ),
-            excluded,
+            "SELECT COUNT(*) " + _ITEM_FROM + remaining_where,
+            remaining_params,
         ).fetchone()[0]
         return {"ok": True, "marked": marked, "remaining_unread": remaining}
     finally:
@@ -1016,11 +1647,13 @@ def board_set_star(item_id: int, payload: dict = Body(...)):
 
 @router.post("/board/read-many")
 def board_read_many(payload: dict = Body(...)):
-    """批量标已读（兼容旧接口），写入逻辑与 /articles/batch-mark-read 共用。"""
+    """按 ids 批量标已读，只处理 images 参数指定分区中的可见文章。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
     ids = payload.get("ids") if isinstance(payload, dict) else None
     if not isinstance(ids, list):
         raise HTTPException(status_code=400, detail="ids must be a list")
-    result = batch_mark_read({"article_ids": ids, "read": True})
+    result = batch_mark_read({"article_ids": ids, "read": True, "images": _payload_images(payload)})
     return {"ok": result["ok"], "available": True, "marked": result["count"]}
 
 
@@ -1071,6 +1704,52 @@ def board_set_subscription_stop(sub_id: int, payload: dict = Body(...)):
 
 
 # ---------------------------------------------------------------------------
+@router.post("/board/subscriptions/batch-config")
+def board_batch_subscription_config(payload: dict = Body(...)):
+    """批量设置三个独立 AI 开关；不按名称、地址或分组名自动推断。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    updates = {}
+    for key in ("ai_summary_enabled", "ai_filter_enabled", "exclude_from_focus"):
+        if key not in payload:
+            continue
+        if not isinstance(payload[key], bool):
+            raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
+        updates[key] = 1 if payload[key] else 0
+    if not updates:
+        raise HTTPException(status_code=400, detail="no AI switches provided")
+    group_id = payload.get("group_id")
+    ids = payload.get("subscription_ids")
+    where, params = "", []
+    if group_id is not None:
+        if type(group_id) is not int or group_id <= 0:
+            raise HTTPException(status_code=400, detail="group_id must be a positive integer")
+        where, params = " WHERE source_group_id = ?", [group_id]
+    elif ids is not None:
+        if not isinstance(ids, list) or not ids:
+            raise HTTPException(status_code=400, detail="subscription_ids must be a non-empty list")
+        cleaned = [int(i) for i in ids if type(i) is int and i > 0]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="subscription_ids must contain positive integers")
+        where = " WHERE id IN (" + ",".join("?" for _ in cleaned) + ")"
+        params = cleaned
+    sets = ", ".join(key + " = ?" for key in updates)
+    conn = _connect()
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        cur = conn.execute(
+            f"UPDATE subscriptions SET {sets}" + where,
+            [*updates.values(), *params],
+        )
+        conn.commit()
+        return {"ok": True, "updated": cur.rowcount or 0, **{
+            key: bool(value) for key, value in updates.items()
+        }}
+    finally:
+        conn.close()
+
+
 # 订阅完整配置：与 airss 的 GLOBAL_CONFIGURABLE_FIELDS 对齐
 # 展板可读写 name / url / interval / source_group_id / cookies /
 # black_keyword / content_to_remove / max_image_number / ai_summary_enabled /
@@ -1143,14 +1822,8 @@ def board_create_subscription(payload: dict = Body(...)):
         "ai_filter_enabled": _clean_sub_value(
             "ai_filter_enabled", payload.get("ai_filter_enabled", False)
         ),
-        "ai_filter_batch_enabled": _clean_sub_value(
-            "ai_filter_batch_enabled", payload.get("ai_filter_batch_enabled", False)
-        ),
-        "ai_filter_prompt": _clean_sub_value(
-            "ai_filter_prompt", payload.get("ai_filter_prompt", "") or ""
-        ),
-        "ai_filter_ref_count": _clean_sub_value(
-            "ai_filter_ref_count", payload.get("ai_filter_ref_count", 0)
+        "exclude_from_focus": _clean_sub_value(
+            "exclude_from_focus", payload.get("exclude_from_focus", False)
         ),
         "enable_proxy": _clean_sub_value(
             "enable_proxy", payload.get("enable_proxy", False)
@@ -1165,9 +1838,6 @@ def board_create_subscription(payload: dict = Body(...)):
         return {"ok": False, "available": False}
     try:
         conn.execute("BEGIN IMMEDIATE")
-        _validate_ai_filter_mode(
-            conn, values["ai_filter_enabled"], values["ai_filter_batch_enabled"]
-        )
         _require_group(conn, values["source_group_id"])
         existing = conn.execute(
             "SELECT id FROM subscriptions WHERE url = ?", (values["url"],)
@@ -1206,17 +1876,8 @@ def board_update_subscription(sub_id: int, payload: dict = Body(...)):
         return {"ok": False, "available": False}
     try:
         conn.execute("BEGIN IMMEDIATE")
-        before = conn.execute(
-            "SELECT ai_filter_enabled, ai_filter_batch_enabled FROM subscriptions WHERE id = ?",
-            (sub_id,),
-        ).fetchone()
-        if before is None:
+        if _get_subscription(conn, sub_id) is None:
             raise HTTPException(status_code=404, detail="subscription not found")
-        _validate_ai_filter_mode(
-            conn,
-            changes.get("ai_filter_enabled", before["ai_filter_enabled"]),
-            changes.get("ai_filter_batch_enabled", before["ai_filter_batch_enabled"]),
-        )
         if "source_group_id" in changes:
             _require_group(conn, changes["source_group_id"])
         if "url" in changes:
@@ -1288,6 +1949,7 @@ def board_delete_subscription(sub_id: int):
         )
         conn.execute("DELETE FROM translate_config WHERE subscription_id = ?", (sub_id,))
         conn.execute("DELETE FROM subscribers WHERE subscription_id = ?", (sub_id,))
+        # 保留报道关联到文章删除时，由共享触发器重算其余来源的分数和时间。
         conn.execute("DELETE FROM articles WHERE subscription_id = ?", (sub_id,))
         conn.execute(
             "UPDATE articles SET duplicate_of = NULL "
@@ -1419,8 +2081,7 @@ def board_update_group(group_id: int, payload: dict = Body(...)):
 def board_set_group_panel(group_id: int, payload: dict = Body(...)):
     """分组在展板聚合视图的可见性。
 
-    in_all=False 时，该分组的文章不出现在「全部分组」视图与全局计数里，
-    选中该分组时仍照常显示；纯面板设置，不影响抓取/推送。
+    in_all=False 时，该组转入独立图片页，不影响抓取和推送。
     """
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
@@ -1462,8 +2123,9 @@ def board_delete_group(group_id: int):
             )
         cur = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         conn.execute(
-            "DELETE FROM board_config WHERE key = ?",
-            (_GROUP_IN_ALL_PREFIX + str(group_id),),
+            "DELETE FROM board_config WHERE key IN (?, ?, ?)",
+            (_GROUP_IN_ALL_PREFIX + str(group_id), _READING_GROUP_PREFIX + str(group_id),
+             "reading_focus_last:" + str(group_id)),
         )
         conn.commit()
         if cur.rowcount == 0:
@@ -1612,127 +2274,22 @@ def _get_translate_settings(conn: sqlite3.Connection) -> dict:
     }
 
 
-# 与 airss/filter.py 的 DEFAULT_FILTER_PROMPT 保持一致（展板进程无法直接 import
-# 插件本体，这里存一份只读副本，仅用于面板展示）。
-DEFAULT_FILTER_PROMPT = (
-    "判断每篇当前文章是否需要过滤。\n"
-    "需要过滤 = 与已有文章，或与当前批次中排在前面的当前文章重复，或明确命中附加过滤规则。\n"
-    "当前文章按给定顺序排列；每篇只与已有文章和排在前面的当前文章比较，不要与排在后面的当前文章比较，"
-    "由后面那篇负责判重，这样同一批重复只保留最前面一篇。\n"
-    "同一主体但不同事件，以及同一事件的实质性新进展，都不算重复。\n"
-    "逐项判断每篇当前文章是否需要过滤。返回项的 id 必须是当前文章的 id，绝不能使用已有文章的 id。"
-    "每篇当前文章恰好返回一项。\n"
-    '只返回 JSON 数组，每项必须是 {"id": 当前文章 ID, "duplicate": 布尔值}；'
-    "true 表示需要过滤，false 表示保留，不要解释。"
-)
-
-
-def _clean_ai_filter_ref_count(value, default: int = 50) -> int:
-    try:
-        num = int(value)
-    except (TypeError, ValueError):
-        return default
-    if num < 0:
-        return 0
-    return min(num, 1000)
-
-
-def _aux_filter_route() -> dict:
-    """当前 Hermes auxiliary.airss_filter 路由，仅用于面板展示。"""
-    block: dict = {}
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        cfg = load_config_readonly() or {}
-        block = ((cfg.get("auxiliary") or {}).get("airss_filter") or {})
-    except Exception:
-        block = {}
-    if not isinstance(block, dict):
-        block = {}
-    return {
-        "provider": str(block.get("provider") or "auto").strip() or "auto",
-        "model": str(block.get("model") or "").strip(),
-        "reasoning_effort": str(block.get("reasoning_effort") or "low").strip(),
-    }
-
-
-def _default_ai_filter_settings() -> dict:
-    return {
-        "ref_count": 50,
-        "batch_size": 0,
-        "prompt": "",
-        "default_prompt": DEFAULT_FILTER_PROMPT,
-        "route": {"provider": "auto", "model": "", "reasoning_effort": "low"},
-    }
-
-
-def _get_ai_filter_settings(conn: sqlite3.Connection) -> dict:
-    """过滤的运行参数（条数/批大小/提示词）；模型与思考等级在 Hermes 辅助模型里。"""
-    ref_count = _clean_ai_filter_ref_count(
-        _get_board_config(conn, "ai_filter_ref_count"), 50
-    )
-    return {
-        "ref_count": ref_count,
-        "batch_size": _current_ai_filter_batch_size(conn),
-        "prompt": (_get_board_config(conn, "ai_filter_prompt") or "").strip(),
-        "default_prompt": DEFAULT_FILTER_PROMPT,
-        "route": _aux_filter_route(),
-    }
-
-
-@router.put("/board/settings/ai-filter")
-def board_set_ai_filter_settings(payload: dict = Body(...)):
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
-    prompt = payload.get("prompt", "")
+@router.post("/board/settings/reading/title-prompt")
+def board_set_global_score_prompt(payload: dict = Body(...)):
+    """全局标题评分提示词；空串 = 恢复内置默认。"""
+    prompt = payload.get("prompt") if isinstance(payload, dict) else None
     if not isinstance(prompt, str):
         raise HTTPException(status_code=400, detail="prompt must be a string")
     prompt = prompt.strip()
-    if len(prompt) > 4000:
-        raise HTTPException(status_code=400, detail="prompt too long (max 4000 chars)")
-    ref_count = _clean_ai_filter_ref_count(payload.get("ref_count"), 50)
-    batch_size = None
-    if "batch_size" in payload:
-        batch_size = schema.batch_size(payload.get("batch_size"))
-
+    if len(prompt) > 8000:
+        raise HTTPException(status_code=400, detail="prompt too long (max 8000 chars)")
     conn = _connect()
     if conn is None:
         return {"ok": False, "available": False}
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        if "prompt" not in payload:
-            prompt = _get_board_config(conn, "ai_filter_prompt") or ""
-        if "ref_count" not in payload:
-            ref_count = _clean_ai_filter_ref_count(_get_board_config(conn, "ai_filter_ref_count"))
-        if batch_size is None:
-            batch_size = _current_ai_filter_batch_size(conn)
-        active = conn.execute(
-            "SELECT 1 FROM subscriptions "
-            "WHERE ai_filter_enabled = 1 AND ai_filter_batch_enabled = 1 LIMIT 1"
-        ).fetchone()
-        if batch_size == 0 and active is not None:
-            raise HTTPException(
-                status_code=400,
-                detail="ai_filter_batch_size cannot be 0 while AI batch filtering is enabled",
-            )
-        _write_board_config(conn, "ai_filter_ref_count", str(ref_count))
-        _write_board_config(conn, "ai_filter_batch_size", str(batch_size))
-        _write_board_config(conn, "ai_filter_prompt", prompt or None)
-        # 旧版面板的插件级模型设置已弃用：清掉，避免误以为还在生效。
-        _write_board_config(conn, "ai_filter_model_type", None)
-        _write_board_config(conn, "ai_filter_model", None)
-        conn.commit()
-        return {
-            "ok": True,
-            "ai_filter": {
-                "ref_count": ref_count,
-                "batch_size": batch_size,
-                "prompt": prompt,
-            },
-        }
-    except HTTPException:
-        conn.rollback()
-        raise
+        _set_board_config(conn, _GLOBAL_SCORE_PROMPT_KEY, prompt or None)
+        title = _reading_title_settings(conn)
+        return {"ok": True, "title": title, **title}
     finally:
         conn.close()
 
@@ -1850,70 +2407,6 @@ def board_set_ai_log_settings(payload: dict = Body(...)):
 # AI 请求日志（面板「AI 日志」页）：只读 ai_request_log，不碰其它表。
 # ---------------------------------------------------------------------------
 
-_AI_LOG_HAS_PENDING_SQL = """
-EXISTS (
-    SELECT 1 FROM articles _pending_article
-    JOIN subscriptions _pending_sub
-      ON _pending_sub.id = _pending_article.subscription_id
-    WHERE l.kind = 'filter' AND _pending_article.ai_filter_batch_state = 1
-      AND (
-          (l.subscription_id IS NOT NULL AND _pending_sub.id = l.subscription_id)
-          OR (l.subscription_id IS NULL AND l.group_id IS NOT NULL
-              AND _pending_sub.source_group_id = l.group_id)
-          OR (l.subscription_id IS NULL AND l.group_id IS NULL)
-      )
-)
-"""
-
-
-def _ai_log_has_pending_articles(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-    if row["kind"] != "filter":
-        return False
-    prompt = row["prompt"] or ""
-    current = None
-    try:
-        marker = re.search(r"(?:^|\n)当前文章：", prompt)
-        if marker:
-            current = json.JSONDecoder().raw_decode(prompt[marker.end():])[0]
-        else:
-            state = json.loads(prompt)
-            if isinstance(state, dict):
-                current = state.get("当前文章（按序号排列，序号越小越早）")
-    except (TypeError, ValueError):
-        pass
-    if isinstance(current, list) and current:
-        ids = [item.get("id") for item in current if isinstance(item, dict)]
-        if len(ids) == len(current) and all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
-            for start in range(0, len(ids), 500):
-                chunk = ids[start:start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                if conn.execute(
-                    "SELECT 1 FROM articles WHERE ai_filter_batch_state = 1 "
-                    f"AND id IN ({placeholders}) LIMIT 1",
-                    chunk,
-                ).fetchone():
-                    return True
-            return False
-
-    # Older or truncated logs cannot be associated with individual articles.
-    # Keep those hidden while their own subscription has pending work.
-    clauses, params = [], []
-    if row["subscription_id"] is not None:
-        clauses.append("s.id = ?")
-        params.append(row["subscription_id"])
-    elif row["group_id"] is not None:
-        clauses.append("s.source_group_id = ?")
-        params.append(row["group_id"])
-    if not clauses:
-        return conn.execute(
-            "SELECT 1 FROM articles WHERE ai_filter_batch_state = 1 LIMIT 1"
-        ).fetchone() is not None
-    return conn.execute(
-        "SELECT 1 FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
-        "WHERE a.ai_filter_batch_state = 1 AND (" + " OR ".join(clauses) + ") LIMIT 1",
-        params,
-    ).fetchone() is not None
-
 @router.get("/board/ai-logs")
 def board_ai_logs(
     kind: str = "",
@@ -1925,15 +2418,14 @@ def board_ai_logs(
     if conn is None:
         return {"available": False, "items": [], "total": 0}
     where, params = [], []
-    if kind in ("summary", "filter"):
+    if kind in ("summary", "filter", "reading_score", "reading_focus"):
         where.append("l.kind = ?")
         params.append(kind)
     q = (q or "").strip()
     if q:
         where.append(
-            "(l.model LIKE ? OR l.provider LIKE ? "
-            "OR (NOT " + _AI_LOG_HAS_PENDING_SQL + " "
-            "AND (l.error LIKE ? OR l.output LIKE ? OR l.system_prompt LIKE ?)))"
+            "(l.model LIKE ? OR l.provider LIKE ? OR l.error LIKE ? "
+            "OR l.output LIKE ? OR l.system_prompt LIKE ?)"
         )
         params.extend(["%" + q + "%"] * 5)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
@@ -1961,8 +2453,6 @@ def board_ai_logs(
         items = []
         for row in rows:
             item = dict(row)
-            if _ai_log_has_pending_articles(conn, row) and item["error"]:
-                item["error"] = "过滤未完成，待审核文章保持隐藏"
             item.pop("prompt", None)
             items.append(item)
         return {
@@ -1995,12 +2485,6 @@ def board_ai_log_detail(log_id: int):
         if row is None:
             raise HTTPException(status_code=404, detail="ai log not found")
         item = dict(row)
-        if _ai_log_has_pending_articles(conn, row):
-            item["prompt"] = ""
-            item["output"] = ""
-            item["system_prompt"] = ""
-            if item["error"]:
-                item["error"] = "过滤未完成，待审核文章保持隐藏"
         item["available"] = True
         return item
     finally:
@@ -2030,7 +2514,6 @@ def board_settings():
             "summary_prompt": "",
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
-            "ai_filter": _default_ai_filter_settings(),
             "retention": _default_retention_settings(),
             "ai_log": _default_ai_log_settings(),
             "reading": _default_reading_settings(),
@@ -2041,7 +2524,6 @@ def board_settings():
             "summary_prompt": (_get_board_config(conn, "summary_prompt") or "").strip(),
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": _get_translate_settings(conn),
-            "ai_filter": _get_ai_filter_settings(conn),
             "retention": _get_retention_settings(conn),
             "ai_log": _get_ai_log_settings(conn),
             "reading": _get_reading_settings(conn),
@@ -2053,7 +2535,6 @@ def board_settings():
             "summary_prompt": "",
             "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
             "translate": {"target_language": "zh-CN", "auto_translate": False, "model": ""},
-            "ai_filter": _default_ai_filter_settings(),
             "retention": _default_retention_settings(),
             "ai_log": _default_ai_log_settings(),
             "reading": _default_reading_settings(),
@@ -2062,20 +2543,197 @@ def board_settings():
         conn.close()
 
 
+def _validate_reading_params(values, fields, *, allow_partial: bool = False):
+    if not isinstance(values, dict):
+        raise HTTPException(status_code=400, detail="无效的阅读参数")
+    unknown = set(values).difference(fields)
+    if unknown:
+        raise HTTPException(
+            status_code=400, detail="未知参数：" + ", ".join(sorted(unknown))
+        )
+    if not allow_partial and set(values) != set(fields):
+        raise HTTPException(status_code=400, detail="阅读参数不完整")
+    for key, value in values.items():
+        low, high = _READING_LIMITS[key]
+        if type(value) is not int or not low <= value <= high:
+            raise HTTPException(status_code=400, detail=f"{key} 必须是 {low}–{high} 之间的整数")
+
+
 @router.put("/board/settings/reading")
 def board_set_reading_settings(payload: dict = Body(...)):
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="payload must be an object")
-    scroll_read = payload.get("scroll_read")
-    if not isinstance(scroll_read, bool):
-        raise HTTPException(status_code=400, detail="scroll_read must be a boolean")
-
-    conn = _connect()
+    if not isinstance(payload, dict) or not payload or set(payload) - {"scroll_read", "enabled", "params"}:
+        raise HTTPException(status_code=400, detail="无效的阅读设置")
+    for key in ("scroll_read", "enabled"):
+        if key in payload and not isinstance(payload[key], bool):
+            raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
+    params = payload.get("params", {})
+    _validate_reading_params(params, _READING_DEFAULTS, allow_partial=True)
+    conn = _connect(require_reading=True)
     if conn is None:
         return {"ok": False, "available": False}
     try:
-        _set_board_config(conn, _READING_SCROLL_KEY, "1" if scroll_read else "0")
-        return {"ok": True, "reading": {"scroll_read": scroll_read}}
+        conn.execute("BEGIN IMMEDIATE")
+        for key, value in params.items():
+            _write_board_config(conn, "reading_" + key, str(value))
+        settings = _get_reading_settings(conn)
+        effective = [settings["params"]] + [g["effective"] for g in settings["groups"]]
+        if any(p["min_batch"] > p["batch_size"] for p in effective):
+            raise HTTPException(status_code=400, detail="全局或分组最小数量不能超过批量")
+        if payload.get("enabled") and not settings["first_enabled_at"]:
+            now = datetime.now(timezone.utc)
+            _write_board_config(conn, "reading_first_enabled_at", now.isoformat())
+            _write_board_config(conn, "reading_candidate_since", (now - timedelta(hours=24)).isoformat())
+        for key in ("scroll_read", "enabled"):
+            if key in payload:
+                _write_board_config(conn, "reading_" + key, "1" if payload[key] else "0")
+        result = _get_reading_settings(conn)
+        conn.commit()
+        return {"ok": True, "reading": result}
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.patch("/board/groups/{group_id}/reading")
+def board_update_group_reading(group_id: int, payload: dict = Body(...)):
+    """分组策略：提示词、偏好、四项攒批/过滤参数，null/空串恢复继承。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    allowed = {"preference", "score_prompt", "reset", *_READING_GROUP_FIELDS}
+    unknown = set(payload) - allowed
+    if unknown:
+        raise HTTPException(status_code=400, detail="未知字段：" + ", ".join(sorted(unknown)))
+    updates: dict = {}
+    if "preference" in payload:
+        if not isinstance(payload["preference"], str) or len(payload["preference"]) > 4000:
+            raise HTTPException(status_code=400, detail="preference must be a string (max 4000 characters)")
+        updates["preference"] = payload["preference"]
+    if "score_prompt" in payload:
+        if not isinstance(payload["score_prompt"], str) or len(payload["score_prompt"]) > 8000:
+            raise HTTPException(status_code=400, detail="score_prompt must be a string (max 8000 characters)")
+        updates["score_prompt"] = payload["score_prompt"]
+    for key in _READING_GROUP_FIELDS:
+        if key not in payload:
+            continue
+        value = payload[key]
+        low, high = _READING_LIMITS[key]
+        if value is None:
+            updates[key] = None
+            continue
+        if type(value) is not int or not low <= value <= high:
+            raise HTTPException(status_code=400, detail=f"{key} 必须是 {low}–{high} 之间的整数")
+        updates[key] = value
+    reset = payload.get("reset") or []
+    if not isinstance(reset, list):
+        raise HTTPException(status_code=400, detail="reset must be a list")
+    for key in reset:
+        if key not in allowed or key == "reset":
+            raise HTTPException(status_code=400, detail=f"不能恢复 {key}")
+        updates[key] = "" if key == "preference" else None
+    if not updates:
+        raise HTTPException(status_code=400, detail="没有可保存的分组策略字段")
+
+    conn = _connect(require_reading=True)
+    if conn is None:
+        return {"ok": False, "available": False}
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_group(conn, group_id)
+        config = _group_reading_config(conn, group_id)
+        if "preference" in updates:
+            old = config.get("preference")
+            old = old.strip() if isinstance(old, str) else ""
+            try:
+                version = max(0, int(config.get("preference_version") or 0))
+            except (TypeError, ValueError, OverflowError):
+                version = 0
+            new_preference = str(updates["preference"] or "").strip()
+            if old != new_preference:
+                version += 1
+            config["preference"] = new_preference
+            config["preference_version"] = version
+        if "score_prompt" in updates:
+            prompt = str(updates["score_prompt"] or "").strip()
+            if prompt:
+                config["score_prompt"] = prompt[:8000]
+            else:
+                config.pop("score_prompt", None)
+        for key in _READING_GROUP_FIELDS:
+            if key not in updates:
+                continue
+            value = updates[key]
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = int(value)
+        _write_board_config(
+            conn,
+            _READING_GROUP_PREFIX + str(group_id),
+            json.dumps(config, ensure_ascii=False),
+        )
+        settings = _get_reading_settings(conn)
+        group = next((g for g in settings["groups"] if g["id"] == group_id), None)
+        if group and group["effective"]["min_batch"] > group["effective"]["batch_size"]:
+            raise HTTPException(status_code=400, detail="分组最小数量不能超过批量")
+        conn.commit()
+        return {"ok": True, "group": group}
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.get("/board/strategy")
+def board_strategy():
+    """分组策略页：评分提示词、偏好、攒批/过滤参数与每日总结配置。"""
+    conn = _connect()
+    if conn is None:
+        return {
+            "available": False,
+            "error": "airss 数据库不存在",
+            "reading": _default_reading_settings(),
+            "groups": [],
+            "global_summary_prompt": "",
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+        }
+    try:
+        conn.execute("BEGIN")
+        reading = _get_reading_settings(conn)
+        global_summary = (_get_board_config(conn, "summary_prompt") or "").strip()
+        groups = []
+        for group in reading["groups"]:
+            row = conn.execute(
+                "SELECT schedules, persona_prompt FROM groups WHERE id = ?",
+                (group["id"],),
+            ).fetchone()
+            persona = ((row["persona_prompt"] if row else "") or "").strip()
+            groups.append({
+                **group,
+                "schedules": _schedules_of(row["schedules"] if row else "[]"),
+                "persona_prompt": persona,
+                "summary_prompt_source": (
+                    "group" if persona else ("global" if global_summary else "default")
+                ),
+            })
+        return {
+            "available": True,
+            "reading": reading,
+            "groups": groups,
+            "global_summary_prompt": global_summary,
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+        }
+    except sqlite3.Error as exc:
+        return {
+            "available": False,
+            "error": str(exc),
+            "reading": _default_reading_settings(),
+            "groups": [],
+            "global_summary_prompt": "",
+            "default_summary_prompt": DEFAULT_SUMMARY_PROMPT,
+        }
     finally:
         conn.close()
 
@@ -2128,14 +2786,26 @@ def board_set_translate_settings(payload: dict = Body(...)):
 
 def _reader_counts(conn: sqlite3.Connection, sub_id: int):
     """返回 (未读数, 真实订阅者数)。未读口径与 /board 一致。"""
+    thresholds, fallback = _effective_filter_thresholds(conn)
+    filtered_clause, filtered_params = reading_config.score_filtered_sql(
+        group_expr="s.source_group_id",
+        score_expr="rs.total_score",
+        enabled_expr="s.ai_filter_enabled",
+        thresholds=thresholds,
+        fallback=fallback,
+    )
     unread = conn.execute(
         "SELECT COUNT(*) FROM articles a "
+        "JOIN subscriptions s ON s.id = a.subscription_id "
+        "LEFT JOIN reading_scores rs ON rs.article_id = a.id "
+        "AND rs.group_id = s.source_group_id "
         "LEFT JOIN board_state bs ON bs.article_id = a.id "
         "WHERE a.subscription_id = ? AND bs.read_at IS NULL "
-        "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-        "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-        "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)",
-        (sub_id,),
+        "AND a.duplicate_of IS NULL "
+        "AND COALESCE(a.ai_filter_result, 0) = 0 "
+        "AND NOT " + filtered_clause +
+        " AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)",
+        [sub_id, *filtered_params],
     ).fetchone()[0]
     subscribers = conn.execute(
         "SELECT COUNT(*) FROM subscribers WHERE subscription_id = ?", (sub_id,)
@@ -2197,24 +2867,45 @@ def _clean_umo(value) -> str:
 
 
 @router.get("/subscriptions")
-def list_subscriptions(include_hidden: bool = False):
+def list_subscriptions(include_hidden: bool = False, images: bool = False):
     conn = _connect()
     if conn is None:
         return {"available": False, "subscriptions": []}
     try:
-        visible_clause = "" if include_hidden else " WHERE visible_in_panel = 1"
+        conn.execute("BEGIN")
+        image_groups = _groups_not_in_all(conn)
+        where_parts = []
+        if not include_hidden:
+            where_parts.append("visible_in_panel = 1")
+        partition, params = _image_scope_clause(image_groups, images, "source_group_id")
+        if partition:
+            where_parts.append(partition)
+        visible_clause = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        thresholds, fallback = _effective_filter_thresholds(conn)
+        filtered_clause, filtered_params = reading_config.score_filtered_sql(
+            group_expr="s.source_group_id",
+            score_expr="rs.total_score",
+            enabled_expr="s.ai_filter_enabled",
+            thresholds=thresholds,
+            fallback=fallback,
+        )
         unread_by_sub = {
             r[0]: r[1]
             for r in conn.execute(
                 "SELECT a.subscription_id, COUNT(*) FROM articles a "
                 "JOIN subscriptions s ON s.id = a.subscription_id "
+                "LEFT JOIN reading_scores rs ON rs.article_id = a.id "
+                "AND rs.group_id = s.source_group_id "
                 "LEFT JOIN board_state bs ON bs.article_id = a.id "
                 "WHERE bs.read_at IS NULL "
-                "AND a.ai_filter_batch_state != 1 AND a.duplicate_of IS NULL "
-                "AND (a.ai_filter_result IS NULL OR a.ai_filter_result = 0) "
-                "AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
+                "AND a.duplicate_of IS NULL "
+                "AND COALESCE(a.ai_filter_result, 0) = 0 "
+                "AND NOT " + filtered_clause +
+                " AND NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
                 + (" AND s.visible_in_panel = 1" if not include_hidden else "")
-                + " GROUP BY a.subscription_id"
+                + (" AND " + partition if partition else "")
+                + " GROUP BY a.subscription_id",
+                [*filtered_params, *params],
             )
         }
         subscribers_by_sub = {
@@ -2232,7 +2923,8 @@ def list_subscriptions(include_hidden: bool = False):
             for r in conn.execute(
                 "SELECT " + _SUB_SELECT + " FROM subscriptions"
                 + visible_clause
-                + " ORDER BY id"
+                + " ORDER BY id",
+                params,
             )
         ]
         return {"available": True, "subscriptions": subs}
@@ -2321,37 +3013,38 @@ def delete_subscription(subscription_id: int):
 @router.get("/articles")
 def list_articles(
     subscription_id: Optional[int] = None,
+    group_id: Optional[int] = None,
     unread_only: bool = False,
-    visible_only: bool = False,
+    visible_only: bool = True,
     keyword: str = "",
     limit: int = 20,
     offset: int = 0,
+    images: bool = False,
 ):
     conn = _connect()
     if conn is None:
         return {"available": False, "items": [], "total": 0}
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
-    clauses, params = [], []
-    # 跨订阅重复的文章不在任何列表里显示。
-    clauses.append("a.ai_filter_batch_state != 1")
-    clauses.append("a.duplicate_of IS NULL")
-    if subscription_id is not None:
-        clauses.append("a.subscription_id = ?")
-        params.append(subscription_id)
-    if visible_only:
-        clauses.append("s.visible_in_panel = 1")
+    conn.execute("BEGIN")
+    image_groups = _groups_not_in_all(conn)
+    filter_thresholds, filter_fallback = _effective_filter_thresholds(conn)
+    clauses, params = _filter_clauses(
+        "all",
+        group_id,
+        subscription_id,
+        keyword,
+        include_hidden=not visible_only,
+        exclude_groups=image_groups,
+        images=images,
+        filter_thresholds=filter_thresholds,
+        filter_fallback=filter_fallback,
+    )
     if unread_only:
         clauses.append("bs.read_at IS NULL")
-        clauses.append("(a.ai_filter_result IS NULL OR a.ai_filter_result = 0)")
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM article_sent _sent WHERE _sent.article_id = a.id)"
         )
-    keyword = (keyword or "").strip()
-    if keyword:
-        clauses.append("(a.title LIKE ? OR a.author LIKE ?)")
-        like = "%" + keyword + "%"
-        params.extend([like, like])
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     try:
         total = conn.execute(
@@ -2364,7 +3057,13 @@ def list_articles(
             + " ORDER BY a.fetched_at DESC, a.id DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
         ).fetchall()
-        items = [_row_to_item(r, media.parse_image_urls(r["image_urls"])) for r in rows]
+        items = [
+            _row_to_item(
+                r, media.parse_image_urls(r["image_urls"]),
+                filter_thresholds, filter_fallback,
+            )
+            for r in rows
+        ]
         return {"available": True, "items": items, "total": total}
     except sqlite3.Error as exc:
         return {"available": False, "error": str(exc), "items": [], "total": 0}
@@ -2473,13 +3172,15 @@ def batch_mark_read(payload: dict = Body(...)):
         if not cleaned:
             return {"ok": True, "count": 0, "read": read}
         placeholders = ",".join("?" for _ in cleaned)
+        conn.execute("BEGIN IMMEDIATE")
+        partition, params = _image_scope_clause(_groups_not_in_all(conn), _payload_images(payload))
         existing = [
-            r[0]
-            for r in conn.execute(
-                "SELECT id FROM articles WHERE ai_filter_batch_state != 1 AND id IN ("
-                + placeholders
-                + ")",
-                cleaned,
+            r[0] for r in conn.execute(
+                "SELECT a.id FROM articles a JOIN subscriptions s ON s.id = a.subscription_id "
+                "WHERE a.duplicate_of IS NULL "
+                "AND s.visible_in_panel = 1 AND a.id IN (" + placeholders + ")"
+                + (" AND " + partition if partition else ""),
+                [*cleaned, *params],
             )
         ]
         if not existing:
@@ -2802,8 +3503,7 @@ def add_subscriber(subscription_id: int, payload: dict = Body(...)):
         subscriber_id = cur.lastrowid
         backfilled = conn.execute(
             "INSERT OR IGNORE INTO article_sent (article_id, subscriber_id) "
-            "SELECT id, ? FROM articles WHERE subscription_id = ? "
-            "AND ai_filter_batch_state != 1",
+            "SELECT id, ? FROM articles WHERE subscription_id = ?",
             (subscriber_id, subscription_id),
         ).rowcount or 0
         conn.commit()
@@ -2870,21 +3570,25 @@ def delete_subscriber(subscription_id: int, subscriber_id: int):
 
 
 @router.get("/groups")
-def list_groups():
+def list_groups(images: bool = False):
     conn = _connect()
     if conn is None:
         return {"available": False, "groups": []}
     try:
+        conn.execute("BEGIN")
+        image_groups = set(_groups_not_in_all(conn))
         counts = {
             r[0]: r[1]
             for r in conn.execute(
-                "SELECT source_group_id, COUNT(*) FROM subscriptions GROUP BY source_group_id"
+                "SELECT source_group_id, COUNT(*) FROM subscriptions WHERE visible_in_panel = 1 GROUP BY source_group_id"
             )
         }
         groups = []
         for r in conn.execute(
             "SELECT id, name, schedules, persona_prompt FROM groups ORDER BY id"
         ):
+            if (r["id"] in image_groups) != images:
+                continue
             groups.append(
                 {
                     "id": r["id"],

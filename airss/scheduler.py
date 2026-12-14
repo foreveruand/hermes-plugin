@@ -14,17 +14,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .batch import AIBatchReviewService, retry_before
 from .config import AIRSSConfig
 from .database import Database
 from .delivery import MessageDelivery
 from .digest import DigestService
 from .fetcher import RSSFetcher
-from .filter import AIFilterService
 from .jobs import JobQueue
 from .models import RSSArticle, RSSSubscription, Subscriber
 from .process_lock import worker_lock
 from .reader import TranslationError, run_cover_task, run_translate_task
+from .reading import ReadingService
 from .render import render_digest_images
 
 logger = logging.getLogger("airss")
@@ -102,8 +101,8 @@ class RSSScheduler:
         fetcher: RSSFetcher,
         config: AIRSSConfig,
         delivery: Optional[MessageDelivery] = None,
-        filter_service: Optional[AIFilterService] = None,
         digest_service: Optional[DigestService] = None,
+        reading_service: Optional[ReadingService] = None,
         profile_dir: Optional[Path] = None,
         owner_check: Optional[Callable[[], bool]] = None,
     ):
@@ -115,9 +114,10 @@ class RSSScheduler:
             default_webhook=config.delivery_config.get("default_webhook", ""),
             telegram_bot_token=config.delivery_config.get("telegram_bot_token", ""),
         )
-        self.filter_service = filter_service or AIFilterService(db, config)
-        self.batch_review = AIBatchReviewService(db, self.filter_service)
         self.digest_service = digest_service or DigestService(
+            db, config, llm_facade=getattr(ctx, "llm", None) if ctx else None
+        )
+        self.reading_service = reading_service or ReadingService(
             db, config, llm_facade=getattr(ctx, "llm", None) if ctx else None
         )
         self.profile_dir = profile_dir
@@ -194,19 +194,20 @@ class RSSScheduler:
 
     async def _serve(self, stop_event: threading.Event) -> None:
         """Process manual requests promptly and run periodic work from the first tick."""
-        next_backlog_check = next_periodic_check = 0.0
+        next_backlog_check = next_periodic_check = next_reading_check = 0.0
+        reading_task: Optional[asyncio.Task] = None
 
         while not self._stopping(stop_event):
             try:
                 await self._handle_jobs(stop_event)
                 if self._stopping(stop_event):
                     break
-                for sub in await self.db.get_due_drains(retry_before()):
-                    if self._stopping(stop_event):
-                        return
-                    released = await self._run_batch_review(sub)
-                    if released and not sub.stop:
-                        await self.deliver_subscription_articles(sub, set(released))
+                # 智能阅读只在这里调度：前端不触发，也不会重复分析。
+                if time.monotonic() >= next_reading_check:
+                    next_reading_check = time.monotonic() + 60
+                    # Analysis must not hold up fetches or delivery.
+                    if reading_task is None or reading_task.done():
+                        reading_task = asyncio.create_task(self._run_reading(stop_event))
                 if time.monotonic() < next_periodic_check:
                     await asyncio.sleep(1)
                     continue
@@ -242,6 +243,17 @@ class RSSScheduler:
 
             await asyncio.sleep(1)
 
+    async def _run_reading(self, stop_event: Optional[threading.Event] = None) -> int:
+        """按组攒批评分并刷新焦点；任何失败都只记日志，不影响抓取与推送。"""
+        try:
+            return await self.reading_service.run_pending(
+                owner=f"airss-{os.getpid()}",
+                stop_check=lambda: self._stopping(stop_event),
+            )
+        except Exception as exc:
+            logger.warning("AIRSS reading run failed (%s)", type(exc).__name__)
+            return 0
+
     async def _handle_jobs(self, stop_event: Optional[threading.Event] = None) -> None:
         """Run submitted operations only while this worker owns the profile lock."""
         for _ in range(3):
@@ -259,7 +271,7 @@ class RSSScheduler:
                     job["id"], job["kind"], type(exc).__name__,
                 )
                 if isinstance(exc, LookupError) and job["kind"] in ("cover", "translate"):
-                    error = "文章不存在或尚未完成审核"
+                    error = "文章不存在"
                 elif isinstance(exc, TranslationError):
                     error = "翻译模型不可用或返回了无效结果，请检查模型配置和日志"
                 else:
@@ -426,7 +438,6 @@ class RSSScheduler:
             if sub.stop:
                 continue
             try:
-                await self._run_batch_review(sub)
                 await self.deliver_subscription_articles(sub, new_article_ids=set())
             except Exception as exc:
                 logger.error("Backlog recovery failed for subscription %s (%s)", sub.id, type(exc).__name__)
@@ -491,39 +502,14 @@ class RSSScheduler:
         #   2) 订阅 black_keyword（命中直接丢弃，不入库）
         #   3) 跨订阅确定性判重（重复也入库，但标记 duplicate_of）
         #   4) 入库；只有未标记重复的文章才算本次新文章
-        #   5) AI 主题过滤（只看未标记重复的新文章）
-        #   6) 推送 / 分组总结（查询层再排除 duplicate_of）
+        #   5) 立即推送 / 留给分组总结；AI 评分在阅读队列里异步攒批
         prepared = self._prepare_fetched_articles(sub, res.articles)
         new_article_ids, new_articles = await self._store_fetched_articles(sub, prepared)
-
-        # AI 主题过滤在抓取后就执行，不依赖是否绑定推送接收端：
-        # 面板的「已过滤」视图对没有接收端的订阅也应有内容。
-        if sub.ai_filter_enabled and sub.id:
-            try:
-                await self._run_ai_filter(sub, new_articles)
-            except Exception as exc:
-                logger.warning(
-                    f"AI filter failed during fetch of subscription {sub.id} ({sub.name}): {exc}"
-                )
-
-        # 累计审核：满批或处于收尾状态的待审文章在这里放行；失败的保持隐藏，
-        # 由下一次抓取或积压恢复重试。
-        await self._run_batch_review(sub)
+        del new_articles  # 评分候选由阅读调度按库中状态统一收集。
 
         # Deliver newly discovered articles + catch up on unpushed backlogs (<24h)
         await self.deliver_subscription_articles(sub, new_article_ids)
         return len(new_article_ids)
-
-    async def _run_batch_review(self, sub: RSSSubscription) -> List[int]:
-        if not sub.id:
-            return []
-        try:
-            return await self.batch_review.process_subscription(sub.id, should_stop=self._stopping)
-        except Exception as exc:
-            logger.warning(
-                "AI batch review failed for subscription %s (%s): %s", sub.id, sub.name, exc
-            )
-            return []
 
     def _prepare_fetched_articles(
         self, sub: RSSSubscription, articles: List[RSSArticle]
@@ -545,7 +531,7 @@ class RSSScheduler:
 
         prepared: List[RSSArticle] = []
         for art in articles:
-            if not art.title and not (sub.ai_filter_enabled and sub.ai_filter_batch_enabled):
+            if not art.title:
                 art.title = "Untitled"
             if regex and art.content:
                 art.content = regex.sub("", art.content)
@@ -588,42 +574,6 @@ class RSSScheduler:
                     art.duplicate_of,
                 )
         return new_article_ids, new_articles
-
-    async def _run_ai_filter(
-        self, sub: RSSSubscription, new_articles: List[RSSArticle]
-    ) -> None:
-        """判断本次新文章 + 少量历史未判定文章，结果缓存在 articles.ai_filter_result。
-
-        backfill 让刚开启过滤的老订阅能逐步追上积压，每次抓取最多处理
-        ai_filter_backfill_limit 篇（默认 50），避免一次性打爆模型。
-        """
-        if not sub.id:
-            return
-        try:
-            backfill_limit = int(
-                self.config.ai_config.get("ai_filter_backfill_limit", 50) or 0
-            )
-        except (TypeError, ValueError):
-            backfill_limit = 50
-        backfill_limit = max(0, min(backfill_limit, 500))
-
-        to_check: List[RSSArticle] = list(new_articles)
-        if backfill_limit > 0:
-            exclude_ids = [a.id for a in to_check if a.id is not None]
-            backlog = await self.db.get_unchecked_articles(
-                sub.id, limit=backfill_limit, exclude_ids=exclude_ids
-            )
-            to_check.extend(backlog)
-        if not to_check:
-            return
-
-        await self.filter_service.filter_duplicate_articles(
-            to_check,
-            group_id=sub.source_group_id,
-            subscription_prompt=sub.ai_filter_prompt,
-            ref_count=sub.ai_filter_ref_count,
-            subscription_id=sub.id,
-        )
 
     async def deliver_subscription_articles(
         self, sub: RSSSubscription, new_article_ids: Set[int]
@@ -676,8 +626,6 @@ class RSSScheduler:
                     continue
 
                 ts = art.fetched_at or art.published_at
-                if art.ai_filter_batch_state == 2 and art.ai_filter_checked_at:
-                    ts = art.ai_filter_checked_at
                 if ts and not ts.tzinfo:
                     ts = ts.replace(tzinfo=timezone.utc)
 
@@ -726,7 +674,11 @@ class RSSScheduler:
         subscriber: Subscriber,
         sub: RSSSubscription,
     ) -> Tuple[List[RSSArticle], List[int]]:
-        """Filter articles based on personal settings, keywords, and AI topic filter."""
+        """Filter articles based on personal settings and keywords.
+
+        Score filtering never applies to delivery: low-score articles are only
+        hidden from reading lists. Historical AI-filter rejections stay excluded.
+        """
         cfg = subscriber.personal_config or {}
         kept: List[RSSArticle] = []
         skipped_ids: List[int] = []
@@ -739,7 +691,7 @@ class RSSScheduler:
         ]
 
         for art in articles:
-            if art.ai_filter_batch_state == 2 and art.ai_filter_result:
+            if art.ai_filter_result:
                 if art.id:
                     skipped_ids.append(art.id)
                 continue
@@ -766,23 +718,6 @@ class RSSScheduler:
                 continue
 
             kept.append(art)
-
-        # AI duplicate topic filter（订阅源级开关，取代旧的个人配置）
-        if sub.ai_filter_enabled and kept:
-            duplicate_ids = await self.filter_service.filter_duplicate_articles(
-                kept,
-                group_id=sub.source_group_id,
-                subscription_prompt=sub.ai_filter_prompt,
-                ref_count=sub.ai_filter_ref_count,
-                subscription_id=sub.id,
-            )
-            final_kept = []
-            for art in kept:
-                if art.id in duplicate_ids:
-                    skipped_ids.append(art.id)
-                else:
-                    final_kept.append(art)
-            kept = final_kept
 
         return kept, skipped_ids
 

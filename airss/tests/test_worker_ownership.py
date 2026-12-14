@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -15,11 +15,9 @@ import pytest
 from plugins import airss
 from plugins.airss.config import AIRSSConfig
 from plugins.airss.database import Database
-from plugins.airss.delivery import MessageDelivery
-from plugins.airss.fetcher import FetchResult, RSSFetcher
-from plugins.airss.filter import AIFilterService
+from plugins.airss.fetcher import FetchResult
 from plugins.airss.jobs import JobPending, JobQueue
-from plugins.airss.models import RSSArticle, RSSSubscription, Subscriber
+from plugins.airss.models import RSSArticle, RSSSubscription
 from plugins.airss.process_lock import ProcessLock
 from plugins.airss.scheduler import RSSScheduler
 from plugins.airss.tools import AirssToolHandlers
@@ -78,36 +76,6 @@ def test_isolated_registration_skips_native_hooks_and_respects_profile_owner(tmp
         for callback in callbacks:
             callback()
         guard.release()
-
-
-@pytest.mark.asyncio
-async def test_paused_subscription_drains_on_disable_without_fetch(tmp_path):
-    db = Database(tmp_path / "rss.db")
-    await db.set_board_config("ai_filter_batch_size", "3")
-    sub_id = await db.add_subscription(RSSSubscription(
-        name="Example", url="https://example.com/paused", stop=True,
-        ai_filter_enabled=True, ai_filter_batch_enabled=True,
-    ))
-    aid = await db.add_article(RSSArticle(subscription_id=sub_id, title="Example", guid="first"))
-    config = AIRSSConfig()
-    reviewed = threading.Event()
-
-    async def review(prompt, system_prompt):
-        reviewed.set()
-        return json.dumps([{"id": aid, "duplicate": False}])
-
-    scheduler = RSSScheduler(None, db, object(), config, profile_dir=tmp_path,
-                             filter_service=AIFilterService(db, config, llm_caller=review))
-    scheduler.start()
-    try:
-        assert not await asyncio.to_thread(reviewed.wait, 0.2)
-        await db.update_subscription_global_config(sub_id, "ai_filter_batch_enabled", False)
-        assert await asyncio.to_thread(reviewed.wait, 5)
-    finally:
-        await asyncio.to_thread(scheduler.stop)
-        await db.close()
-    with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT ai_filter_batch_state FROM articles").fetchone() == (2,)
 
 
 def test_job_claim_and_interruption_are_persistent(tmp_path):
@@ -184,7 +152,6 @@ def test_job_persistence_failure_can_be_recovered(tmp_path):
             object(),
             AIRSSConfig(),
             delivery=object(),
-            filter_service=object(),
             digest_service=object(),
         )
         job_id = scheduler.jobs.submit("probe", {})
@@ -215,8 +182,7 @@ def test_standby_worker_takes_over_after_owner_stops(tmp_path):
                 object(),
                 AIRSSConfig(),
                 delivery=object(),
-                filter_service=object(),
-                digest_service=object(),
+                    digest_service=object(),
                 profile_dir=tmp_path,
             )
             self.entered = entered
@@ -254,8 +220,7 @@ def test_worker_lock_is_held_until_inflight_work_finishes(tmp_path):
                 object(),
                 AIRSSConfig(),
                 delivery=object(),
-                filter_service=object(),
-                digest_service=object(),
+                    digest_service=object(),
                 profile_dir=tmp_path,
             )
             self.entered = entered
@@ -307,7 +272,6 @@ def test_reader_jobs_use_the_owning_database_and_llm(tmp_path):
             object(),
             AIRSSConfig(),
             delivery=object(),
-            filter_service=object(),
             digest_service=object(),
             profile_dir=tmp_path,
         )
@@ -365,85 +329,6 @@ def test_queued_fetch_is_run_by_the_profile_worker(tmp_path):
             assert fetcher.calls == 1
         finally:
             scheduler.stop()
-            await db.close()
-
-    asyncio.run(exercise())
-
-
-def test_fetch_entrypoint_waits_for_a_complete_ai_batch(tmp_path):
-    class FakeFetcher:
-        def __init__(self):
-            self.count = 0
-
-        async def fetch_feed(self, **kwargs):
-            self.count += 1
-            return FetchResult(
-                success=True,
-                articles=[RSSArticle(
-                    title=f"Example {self.count}",
-                    guid=f"example-{self.count}",
-                    link=f"https://example.com/article-{self.count}",
-                )],
-            )
-
-    async def exercise():
-        db = Database(tmp_path / "rss.db")
-        await db.init_db()
-        await db.set_board_config("ai_filter_batch_size", "2")
-        sub = RSSSubscription(
-            name="Example",
-            url="https://example.com/feed",
-            ai_filter_enabled=True,
-            ai_filter_batch_enabled=True,
-        )
-        sub.id = await db.add_subscription(sub)
-        await db.add_subscriber(Subscriber(subscription_id=sub.id, umo="mock:user"))
-        calls, delivered = [], []
-
-        async def llm_caller(prompt, system_prompt):
-            payload = json.JSONDecoder().raw_decode(prompt.split("当前文章：", 1)[1])[0]
-            calls.append([item["id"] for item in payload])
-            return json.dumps([{"id": item["id"], "duplicate": False} for item in payload])
-
-        async def sender(umo, text):
-            delivered.append(text)
-            return True
-
-        config = AIRSSConfig()
-        scheduler = RSSScheduler(
-            None,
-            db,
-            FakeFetcher(),
-            config,
-            delivery=MessageDelivery(platform_sender=sender),
-            filter_service=AIFilterService(db, config, llm_caller=llm_caller),
-        )
-        try:
-            await scheduler.fetch_subscription(sub)
-            assert calls == []
-            assert delivered == []
-            with sqlite3.connect(db.db_path) as conn:
-                assert conn.execute("SELECT ai_filter_batch_state FROM articles").fetchall() == [(1,)]
-                conn.execute("UPDATE articles SET fetched_at = ?", (
-                    (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(),
-                ))
-
-            # A real entry with no title must not become a synthetic 'Untitled'
-            # candidate that releases the first article before a valid second one.
-            missing = RSSFetcher()._parse_entries([{"link": "https://example.com/no-title"}])
-            await scheduler._store_fetched_articles(sub, scheduler._prepare_fetched_articles(sub, missing))
-            assert await scheduler._run_batch_review(sub) == []
-            assert not calls
-
-            await scheduler.fetch_subscription(sub)
-            assert len(calls) == 1
-            assert len(calls[0]) == 2
-            assert len(delivered) == 2
-            with sqlite3.connect(db.db_path) as conn:
-                assert conn.execute(
-                    "SELECT ai_filter_batch_state FROM articles ORDER BY id"
-                ).fetchall() == [(2,), (1,), (2,)]
-        finally:
             await db.close()
 
     asyncio.run(exercise())

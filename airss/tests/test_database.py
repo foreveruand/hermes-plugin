@@ -157,7 +157,6 @@ async def test_cross_subscription_duplicate_lookup(tmp_path):
     assert await db.add_article(marked)
     assert await db.get_recent_articles(sub2.id) == []
     assert await db.get_unsent_articles(sub2.id) == []
-    assert await db.get_unchecked_articles(sub2.id) == []
 
     # 命中已标记的重复时，沿 duplicate_of 归到最早的保留文章
     sub3 = RSSSubscription(name="mirror-c", url="https://c.example.com/feed.xml")

@@ -13,14 +13,18 @@ class _Ctx:
         self.calls.append((key, kwargs))
 
 
-def test_registers_summary_and_filter_slots():
+def test_registers_summary_and_reading_slots_only():
     ctx = _Ctx()
     tasks = _register_aux_tasks(ctx)
-    assert tasks == {"summary": "airss_summary", "filter": "airss_filter"}
+    assert tasks == {
+        "summary": "airss_summary",
+        "reading": "airss_reading",
+    }
     by_key = {key: kwargs for key, kwargs in ctx.calls}
-    assert set(by_key) == {"airss_summary", "airss_filter"}
+    assert set(by_key) == {"airss_summary", "airss_reading"}
     assert by_key["airss_summary"]["defaults"]["reasoning_effort"] == "medium"
-    assert by_key["airss_filter"]["defaults"]["reasoning_effort"] == "low"
+    assert by_key["airss_reading"]["defaults"]["provider"] == "auto"
+    assert by_key["airss_reading"]["defaults"]["reasoning_effort"] == "low"
 
 
 def test_old_host_without_aux_slots_is_supported():

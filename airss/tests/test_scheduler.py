@@ -205,30 +205,18 @@ async def test_cross_subscription_duplicate_marked_not_delivered_or_filtered(tmp
         delivered.append((umo, text))
         return True
 
-    class FakeFilter:
-        def __init__(self):
-            self.calls = []
-
-        async def filter_duplicate_articles(self, articles, **kwargs):
-            self.calls.append([a.title for a in articles])
-            return set()
-
-    fake_filter = FakeFilter()
     scheduler = RSSScheduler(
         None,
         db,
         MockFetcher(),
         config,
         delivery=MessageDelivery(platform_sender=mock_sender),
-        filter_service=fake_filter,
     )
 
     sub1 = RSSSubscription(name="src-a", url="https://a.example.com/rss.xml", interval=5)
     sub2 = RSSSubscription(name="src-b", url="https://b.example.com/rss.xml", interval=5)
     sub1.id = await db.add_subscription(sub1)
     sub2.id = await db.add_subscription(sub2)
-    sub2.ai_filter_enabled = True
-    await db.update_subscription(sub2)
 
     sub1_subscriber = Subscriber(subscription_id=sub1.id, umo="mock:user1", personal_config={})
     await db.add_subscriber(sub1_subscriber)
@@ -239,7 +227,6 @@ async def test_cross_subscription_duplicate_marked_not_delivered_or_filtered(tmp
     # 第二次抓取命中跨订阅重复：不算新文章、不推送、不进 AI。
     assert await scheduler.fetch_subscription(sub2) == 0
     assert len(delivered) == 1
-    assert fake_filter.calls == []
 
     async with db._acquire() as conn:
         rows = await (await conn.execute(

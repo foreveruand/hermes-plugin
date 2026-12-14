@@ -1,330 +1,120 @@
-"""Tests for the subscription-level AI filter and subscription-scoped references."""
+"""Subscription-level AI switches now drive local score filtering only."""
+
+from datetime import datetime, timezone
 
 import pytest
 
-from plugins.airss.config import AIRSSConfig
 from plugins.airss.database import Database
-from plugins.airss.filter import AIFilterService
-from plugins.airss.models import (
-    GLOBAL_CONFIGURABLE_FIELDS,
-    RSSArticle,
-    RSSSubscription,
-    Subscriber,
-)
-from plugins.airss.scheduler import RSSScheduler
+from plugins.airss.models import RSSArticle, RSSSubscription
 
 
-async def _add_sub(db, name, url, group_id):
-    return await db.add_subscription(
-        RSSSubscription(name=name, url=url, source_group_id=group_id)
-    )
-
-
-@pytest.mark.asyncio
-async def test_subscription_candidates_do_not_cross_sources(tmp_path):
-    db = Database(tmp_path / "scope.db")
+async def _seed(tmp_path, *, ai_filter_enabled=True):
+    db = Database(tmp_path / "score_filter.db")
     await db.init_db()
-    sub_a = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub_b = await _add_sub(db, "B", "https://example.com/b.xml", 1)
-
-    await db.add_article(
-        RSSArticle(subscription_id=sub_b, title="Other source story", guid="b1",
-                   link="https://example.com/b1")
-    )
-    mine = await db.add_article(
-        RSSArticle(subscription_id=sub_a, title="Same source story", guid="a1",
-                   link="https://example.com/a1")
-    )
-    assert mine
-
-    candidates = await db.get_subscription_ai_filter_candidates(
-        sub_a, exclude_article_ids=[], limit=50
-    )
-    assert [title for _id, title in candidates] == ["Same source story"]
-
-    candidates_b = await db.get_subscription_ai_filter_candidates(
-        sub_b, exclude_article_ids=[], limit=50
-    )
-    assert [title for _id, title in candidates_b] == ["Other source story"]
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_filter_reports_duplicate_from_same_subscription(tmp_path):
-    db = Database(tmp_path / "dup.db")
-    await db.init_db()
-    sub = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-
-    existing_id = await db.add_article(
-        RSSArticle(subscription_id=sub, title="Breaking: same event", guid="e1",
-                   link="https://example.com/e1")
-    )
-    target = RSSArticle(id=999, subscription_id=sub, title="Breaking again",
-                        guid="t1", link="https://example.com/t1")
-    real_id = await db.add_article(target)
-    target.id = real_id
-
-    async def mock_llm(prompt: str, system_prompt: str = "") -> str:
-        return '[{"id": %d, "duplicate": true}]' % real_id
-
-    service = AIFilterService(db, AIRSSConfig(), llm_caller=mock_llm)
-    duplicates = await service.filter_duplicate_articles(
-        [target], group_id=1, subscription_id=sub,
-        subscription_prompt="只看科技新闻", ref_count=5,
-    )
-    assert duplicates == {real_id}
-    # 参考文章来自同订阅源
-    assert existing_id != real_id
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_filter_reference_set_is_subscription_scoped(tmp_path):
-    """同分组但不同订阅源的文章不能进入参考集。"""
-    db = Database(tmp_path / "scoped.db")
-    await db.init_db()
-    sub_a = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub_b = await _add_sub(db, "B", "https://example.com/b.xml", 1)
-
-    await db.add_article(
-        RSSArticle(subscription_id=sub_b, title="Cross source headline", guid="b1",
-                   link="https://example.com/b1")
-    )
-    await db.add_article(
-        RSSArticle(subscription_id=sub_a, title="Same source reference", guid="a1",
-                   link="https://example.com/a1")
-    )
-    target = RSSArticle(
-        subscription_id=sub_a, title="New story", guid="a2",
-        link="https://example.com/a2",
-    )
-    target.id = await db.add_article(target)
-
-    prompts = []
-
-    async def mock_llm(prompt: str, system_prompt: str = "") -> str:
-        prompts.append(prompt)
-        return '[{"id": %d, "duplicate": false}]' % target.id
-
-    service = AIFilterService(db, AIRSSConfig(), llm_caller=mock_llm)
-    duplicates = await service.filter_duplicate_articles(
-        [target], group_id=1, subscription_id=sub_a
-    )
-
-    assert duplicates == set()
-    assert len(prompts) == 1
-    references = prompts[0].split("已有文章：", 1)[1]
-    assert "Same source reference" in references
-    assert "Cross source headline" not in references
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_scheduler_gates_on_subscription_switch(tmp_path):
-    db = Database(tmp_path / "gate.db")
-    await db.init_db()
-    sub_id = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub = await db.get_subscription(sub_id)
-    assert sub is not None
-    sub.ai_filter_enabled = True
-    sub.ai_filter_ref_count = 3
-    await db.update_subscription(sub)
-
-    reloaded = await db.get_subscription(sub_id)
-    assert reloaded is not None
-    assert reloaded.ai_filter_enabled is True
-    assert reloaded.ai_filter_ref_count == 3
-
-    # 未开启过滤的订阅不进入 AI 过滤分支
-    sub.ai_filter_enabled = False
-    await db.update_subscription(sub)
-
-    class _FakeFilter:
-        def __init__(self):
-            self.calls = 0
-
-        async def filter_duplicate_articles(self, *args, **kwargs):
-            self.calls += 1
-            return set()
-
-    fake = _FakeFilter()
-    scheduler = RSSScheduler(None, db, None, AIRSSConfig(), filter_service=fake)
-    art = RSSArticle(id=1, subscription_id=sub_id, title="t", guid="g",
-                     link="https://example.com/g")
-    subscriber = Subscriber(id=1, subscription_id=sub_id, umo="telegram:1")
-    kept, skipped = await scheduler.filter_articles_for_subscriber([art], subscriber, sub)
-    assert kept == [art]
-    assert skipped == []
-    assert fake.calls == 0
-
-    sub.ai_filter_enabled = True
-    await scheduler.filter_articles_for_subscriber([art], subscriber, sub)
-    assert fake.calls == 1
-    await db.close()
-
-
-def test_ai_filter_fields_are_globally_configurable():
-    assert "ai_filter_enabled" in GLOBAL_CONFIGURABLE_FIELDS
-    assert "ai_filter_prompt" in GLOBAL_CONFIGURABLE_FIELDS
-    assert "ai_filter_ref_count" in GLOBAL_CONFIGURABLE_FIELDS
-
-
-@pytest.mark.asyncio
-async def test_batch_chunks_share_one_reference_set(tmp_path):
-    """批量设置：每批一次请求；同批/跨批文章互不作为参考，避免互相屏蔽。"""
-    import json
-
-    db = Database(tmp_path / "batch.db")
-    await db.init_db()
-    sub_id = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    await db.add_article(
-        RSSArticle(subscription_id=sub_id, title="Reference article", guid="r",
-                   link="https://example.com/r")
-    )
-
-    a = RSSArticle(subscription_id=sub_id, title="Story A", guid="a", link="https://example.com/a")
-    b = RSSArticle(subscription_id=sub_id, title="Story B", guid="b", link="https://example.com/b")
-    a.id = await db.add_article(a)
-    b.id = await db.add_article(b)
-
-    await db.set_board_config("ai_filter_batch_size", "1")
-
-    calls = []
-
-    class Facade:
-        async def acomplete(self, **kwargs):
-            calls.append(kwargs["messages"][-1]["content"])
-            # 从提示词里解析当前文章 id，逐篇返回不重复
-            payload = kwargs["messages"][-1]["content"]
-            current = json.loads(payload.split("当前文章：", 1)[1].split("\n已有文章：", 1)[0])
-            return json.dumps([{"id": item["id"], "duplicate": False} for item in current])
-
-    service = AIFilterService(db, AIRSSConfig(), llm_facade=Facade())
-    duplicates = await service.filter_duplicate_articles([a, b], group_id=1, subscription_id=sub_id)
-
-    assert duplicates == set()
-    assert len(calls) == 2
-    for prompt in calls:
-        # 两篇文章互为同批，任何一次请求都不能把对方当参考
-        refs = prompt.split("已有文章：", 1)[1]
-        assert "Story A" not in refs
-        assert "Story B" not in refs
-        assert "Reference article" in refs
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_fetch_filters_even_without_subscribers(tmp_path):
-    """订阅源级过滤在抓取后执行，不再依赖推送接收端。"""
-    from plugins.airss.fetcher import FetchResult
-
-    db = Database(tmp_path / "fetch.db")
-    await db.init_db()
-    sub_id = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub = await db.get_subscription(sub_id)
-    sub.ai_filter_enabled = True
-    await db.update_subscription(sub)
-
-    for i in range(3):
-        await db.add_article(
-            RSSArticle(subscription_id=sub_id, title=f"old-{i}", guid=f"o{i}",
-                       link=f"https://example.com/o{i}")
+    sub_id = await db.add_subscription(
+        RSSSubscription(
+            name="Example",
+            url="https://example.com/feed.xml",
+            ai_filter_enabled=ai_filter_enabled,
         )
-
-    class Fetcher:
-        async def fetch_feed(self, **kwargs):
-            return FetchResult(
-                success=True,
-                articles=[RSSArticle(title="new", guid="n", link="https://example.com/n")],
+    )
+    ids = {}
+    for title, score in (("unscored", None), ("low", 30), ("equal", 40), ("high", 80)):
+        article_id = await db.add_article(
+            RSSArticle(
+                subscription_id=sub_id,
+                title=title,
+                link=f"https://example.com/{title}",
+                fetched_at=datetime.now(timezone.utc),
             )
-
-    class FakeFilter:
-        def __init__(self):
-            self.calls = []
-
-        async def filter_duplicate_articles(self, articles, **kwargs):
-            self.calls.append(([a.title for a in articles], kwargs))
-            return set()
-
-    fake = FakeFilter()
-    scheduler = RSSScheduler(None, db, Fetcher(), AIRSSConfig(), filter_service=fake)
-    await scheduler.fetch_subscription(sub)
-
-    assert len(fake.calls) == 1
-    titles, kwargs = fake.calls[0]
-    assert "new" in titles
-    assert "old-0" in titles  # 积压文章会补跑
-    assert kwargs["subscription_id"] == sub_id
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_fetch_backfill_is_bounded(tmp_path):
-    from plugins.airss.fetcher import FetchResult
-
-    db = Database(tmp_path / "bounded.db")
-    await db.init_db()
-    sub_id = await _add_sub(db, "A", "https://example.com/a.xml", 1)
-    sub = await db.get_subscription(sub_id)
-    sub.ai_filter_enabled = True
-    await db.update_subscription(sub)
-    for i in range(5):
-        await db.add_article(
-            RSSArticle(subscription_id=sub_id, title=f"old-{i}", guid=f"o{i}",
-                       link=f"https://example.com/o{i}")
         )
-
-    class Fetcher:
-        async def fetch_feed(self, **kwargs):
-            return FetchResult(success=True, articles=[])
-
-    class FakeFilter:
-        def __init__(self):
-            self.calls = []
-
-        async def filter_duplicate_articles(self, articles, **kwargs):
-            self.calls.append([a.title for a in articles])
-            return set()
-
-    config = AIRSSConfig()
-    config.ai_config["ai_filter_backfill_limit"] = 2
-    fake = FakeFilter()
-    scheduler = RSSScheduler(None, db, Fetcher(), config, filter_service=fake)
-    await scheduler.fetch_subscription(sub)
-    assert len(fake.calls) == 1
-    assert len(fake.calls[0]) == 2
-    await db.close()
+        ids[title] = article_id
+        if score is not None:
+            async with db._acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO reading_scores (article_id, group_id, content_score, "
+                    "interest_score, total_score, level, reason, preference_version, "
+                    "batch_id, scored_at, version) "
+                    "VALUES (?, 1, ?, NULL, ?, 'A', 'reason', 0, 'fixture', ?, 1)",
+                    (article_id, score, score, datetime.now(timezone.utc).isoformat()),
+                )
+                await conn.commit()
+    return db, sub_id, ids
 
 
 @pytest.mark.asyncio
-async def test_filter_route_comes_from_hermes_aux_task(tmp_path, monkeypatch):
-    """模型/路由不再读插件设置，改为 Hermes auxiliary.airss_filter。"""
-    from plugins.airss import filter as filter_mod
+async def test_ai_filter_switch_and_threshold_apply_to_existing_scores_immediately(tmp_path):
+    db, sub_id, ids = await _seed(tmp_path)
+    try:
+        async def titles():
+            return {article.title for article in await db.get_recent_articles(limit=20)}
 
-    db = Database(tmp_path / "route.db")
+        # Default threshold 0 shows every scored article.
+        assert await titles() == {"unscored", "low", "equal", "high"}
+
+        await db.set_board_config("reading_filter_min_score", "40")
+        assert await titles() == {"unscored", "equal", "high"}
+
+        await db.set_board_config("reading_filter_min_score", "30")
+        assert await titles() == {"unscored", "low", "equal", "high"}
+
+        await db.set_board_config("reading_filter_min_score", "41")
+        assert await titles() == {"unscored", "high"}
+
+        # A group override of 0 is explicit: it must not inherit global 41.
+        await db.update_reading_group_strategy(1, {"filter_min_score": 0})
+        assert await titles() == {"unscored", "low", "equal", "high"}
+
+        # The switch remains independent from scoring and delivery.
+        sub = await db.get_subscription(sub_id)
+        sub.ai_filter_enabled = False
+        await db.update_subscription(sub)
+        await db.update_reading_group_strategy(1, {"filter_min_score": 60})
+        assert await titles() == {"unscored", "low", "equal", "high"}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_historical_ai_filter_results_are_kept_but_not_regenerated(tmp_path):
+    db, sub_id, ids = await _seed(tmp_path)
+    try:
+        async with db._acquire() as conn:
+            await conn.execute(
+                "UPDATE articles SET ai_filter_result = 1 WHERE id = ?", (ids["low"],)
+            )
+            await conn.commit()
+        titles = {article.title for article in await db.get_recent_articles(limit=20)}
+        assert "low" not in titles
+        # Feedback/delivery history is not rewritten by the filter switch.
+        async with db._acquire() as conn:
+            row = await conn.execute(
+                "SELECT ai_filter_result FROM articles WHERE id = ?", (ids["low"],)
+            )
+            assert (await row.fetchone())[0] == 1
+            columns = {
+                row[1] for row in await (await conn.execute("PRAGMA table_info(articles)")).fetchall()
+            }
+        assert "ai_filter_result" in columns
+        assert "ai_filter_batch_state" in columns
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_exclude_from_focus_defaults_to_false_for_new_and_existing_sources(tmp_path):
+    db = Database(tmp_path / "exclude.sqlite")
     await db.init_db()
-    service = AIFilterService(db, AIRSSConfig())
-
-    monkeypatch.setattr(
-        filter_mod,
-        "_aux_task_route",
-        lambda task: {
-            "provider": "typesafe-jev",
-            "model": "jev-latest",
-            "base_url": "https://api.typesafe.ai/v1",
-        },
-    )
-    settings = await service._effective_settings()
-    assert settings["model_type"] == "jev"
-    assert settings["model"] == "jev-latest"
-    assert settings["base_url"] == "https://api.typesafe.ai/v1"
-
-    monkeypatch.setattr(
-        filter_mod,
-        "_aux_task_route",
-        lambda task: {"provider": "auto", "model": "", "base_url": ""},
-    )
-    settings = await service._effective_settings()
-    assert settings["model_type"] == "generative"
-    assert settings["model"] == ""
-    await db.close()
+    try:
+        first = await db.add_subscription(
+            RSSSubscription(name="First", url="https://example.com/1.xml")
+        )
+        second = RSSSubscription(name="Second", url="https://example.com/2.xml")
+        second.exclude_from_focus = True
+        second_id = await db.add_subscription(second)
+        assert (await db.get_subscription(first)).exclude_from_focus is False
+        assert (await db.get_subscription(second_id)).exclude_from_focus is True
+        await db.update_subscription_global_config(second_id, "exclude_from_focus", False)
+        assert (await db.get_subscription(second_id)).exclude_from_focus is False
+    finally:
+        await db.close()

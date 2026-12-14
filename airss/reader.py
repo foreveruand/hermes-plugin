@@ -117,7 +117,7 @@ def _fetch_page_meta(link: str):
 def _set_article_cover(conn, article_id: int, image_url, status: str, embed_url=None) -> None:
     conn.execute(
         "INSERT INTO article_covers (article_id, image_url, status, embed_url, fetched_at) "
-        "SELECT id, ?, ?, ?, ? FROM articles WHERE id = ? AND ai_filter_batch_state != 1 "
+        "SELECT id, ?, ?, ?, ? FROM articles WHERE id = ? "
         "ON CONFLICT(article_id) DO UPDATE SET "
         "image_url = excluded.image_url, status = excluded.status, "
         "embed_url = excluded.embed_url, fetched_at = excluded.fetched_at",
@@ -131,7 +131,7 @@ def run_cover_task(path: Path, item_id: int) -> dict:
         row = conn.execute(
             "SELECT a.link, a.image_urls, a.content, ac.image_url, ac.status, ac.embed_url "
             "FROM articles a LEFT JOIN article_covers ac ON ac.article_id = a.id "
-            "WHERE a.id = ? AND a.ai_filter_batch_state != 1",
+            "WHERE a.id = ?",
             (item_id,),
         ).fetchone()
         if row is None:
@@ -240,7 +240,7 @@ def run_translate_task(path: Path, payload: dict, llm) -> dict:
                    (SELECT value FROM board_config WHERE key = 'translate_model') AS model
             FROM articles a LEFT JOIN article_translations t
               ON t.article_id = a.id AND t.target_language = ?
-            WHERE a.id = ? AND a.ai_filter_batch_state != 1
+            WHERE a.id = ?
             """,
             (language, article_id),
         ).fetchone()
@@ -274,7 +274,7 @@ def run_translate_task(path: Path, payload: dict, llm) -> dict:
             """
             INSERT INTO article_translations
                 (article_id, target_language, translated_title, translated_content, created_at)
-            SELECT id, ?, ?, ?, ? FROM articles WHERE id = ? AND ai_filter_batch_state != 1
+            SELECT id, ?, ?, ?, ? FROM articles WHERE id = ?
             ON CONFLICT(article_id, target_language) DO UPDATE SET
                 translated_title = excluded.translated_title,
                 translated_content = excluded.translated_content,

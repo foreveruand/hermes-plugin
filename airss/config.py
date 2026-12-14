@@ -23,20 +23,6 @@ class AIRSSConfig:
             "ai_digest_image_enabled": True,
             "ai_digest_image_width": 900,
             "ai_digest_image_scale": 2,
-            # AI 过滤的运行参数；模型 / provider / 思考等级统一由 Hermes
-            # auxiliary.airss_filter 决定（插件不再提供模型选择）。
-            "ai_filter_prompt": "",
-            # 过滤时作为参照的同订阅源文章数量（0 = 用内置默认）。
-            "ai_filter_ref_count": 50,
-            # 每次请求一起判断的文章数（0 = 全部一次）。参考文章不计入此数。
-            "ai_filter_batch_size": 0,
-            # 每次抓取用于补跑历史未判定文章的上限（0 = 不补跑）。
-            "ai_filter_backfill_limit": 50,
-            # jev 路由的兜底配置：留空时沿用 jev-approvals 插件的 base_url 与环境变量。
-            "ai_filter_decision_url": "",
-            "ai_filter_decision_key": "",
-            "ai_filter_decision_model": "~typesafe/jev-latest",
-            "ai_filter_decision_threshold": 0.5,
         }
     )
     fetch_config: Dict[str, Any] = field(
@@ -79,6 +65,30 @@ class AIRSSConfig:
             "telegram_bot_token": "",
         }
     )
+    # 智能阅读：只有用户手动开启后才运行；面板 board_config 可覆盖这些默认值，
+    # 分组级覆盖四项评分/过滤参数。标题评分与焦点分别使用 Hermes 辅助任务
+    # auxiliary.airss_reading / auxiliary.airss_summary。
+    reading_config: Dict[str, Any] = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "batch_size": 100,
+            "max_wait_hours": 6,
+            "min_batch": 10,
+            "filter_min_score": 0,
+            "focus_min_score": 80,
+            "focus_max_events": 10,
+            "focus_max_reports": 3,
+            "focus_report_chars": 1000,
+            # 焦点重算间隔：只有攒批评分完成后或到了这个间隔才重新聚合。
+            "focus_interval_minutes": 30,
+            # 领取租约与失败退避：过期领取回收，失败按次数指数退避。
+            "claim_timeout_minutes": 10,
+            "retry_backoff_minutes": 5,
+            "max_attempts": 5,
+            # 首启边界：首次开启时纳入最近 N 小时的未读，之后不再重算。
+            "first_enable_lookback_hours": 24,
+        }
+    )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any] | None) -> "AIRSSConfig":
@@ -92,6 +102,7 @@ class AIRSSConfig:
             "proxy_config",
             "storage_config",
             "delivery_config",
+            "reading_config",
         ]:
             if key in data and isinstance(data[key], dict):
                 getattr(cfg, key).update(data[key])

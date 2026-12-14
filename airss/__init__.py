@@ -13,8 +13,8 @@ from .database import Database
 from .delivery import MessageDelivery
 from .digest import DigestService
 from .fetcher import RSSFetcher
-from .filter import AIFilterService
 from .process_lock import ProcessLock
+from .reading import ReadingService
 from .scheduler import RSSScheduler
 from .telegram_ui import wire_telegram_handlers
 from .tools import register_all_tools
@@ -76,7 +76,7 @@ def _is_gateway_process(profile_dir: Path) -> bool:
 def _register_aux_tasks(ctx) -> dict:
     """Register Hermes auxiliary slots so reasoning_effort/timeout live in Hermes config.
 
-    Returns {"summary": key, "filter": key}; empty when the host predates
+    Returns {"summary": key, "reading": key}; empty when the host predates
     register_auxiliary_task, in which case callers keep the old direct path.
     """
     if not hasattr(ctx, "register_auxiliary_task"):
@@ -84,8 +84,8 @@ def _register_aux_tasks(ctx) -> dict:
     try:
         ctx.register_auxiliary_task(
             "airss_summary",
-            display_name="AIRSS 日报总结",
-            description="AIRSS 分组日报的 AI 总结。",
+            display_name="AIRSS 日报总结与焦点",
+            description="AIRSS 分组日报、今日焦点事件聚合与概况生成。",
             defaults={
                 "provider": "auto",
                 "model": "",
@@ -94,9 +94,9 @@ def _register_aux_tasks(ctx) -> dict:
             },
         )
         ctx.register_auxiliary_task(
-            "airss_filter",
-            display_name="AIRSS 主题过滤",
-            description="AIRSS 文章主题去重过滤。",
+            "airss_reading",
+            display_name="AIRSS 智能阅读",
+            description="AIRSS 文章价值评分与个人兴趣匹配（独立于总结与焦点）。",
             defaults={
                 "provider": "auto",
                 "model": "",
@@ -104,7 +104,10 @@ def _register_aux_tasks(ctx) -> dict:
                 "reasoning_effort": "low",
             },
         )
-        return {"summary": "airss_summary", "filter": "airss_filter"}
+        return {
+            "summary": "airss_summary",
+            "reading": "airss_reading",
+        }
     except Exception as exc:
         logger.warning("AIRSS auxiliary task registration failed: %s", exc)
         return {}
@@ -121,6 +124,7 @@ def register(ctx) -> None:
             "proxy_config",
             "storage_config",
             "delivery_config",
+            "reading_config",
         ]:
             val = ctx.get_config(section, None)
             if val is not None:
@@ -148,18 +152,18 @@ def register(ctx) -> None:
     # auxiliary.<task> 统一管理，插件不自行实现推理参数。
     aux_tasks = _register_aux_tasks(ctx)
 
-    filter_service = AIFilterService(
-        db,
-        config,
-        llm_facade=getattr(ctx, "llm", None),
-        profile_dir=profile_dir,
-        aux_task=aux_tasks.get("filter"),
-    )
     digest_service = DigestService(
         db,
         config,
         llm_facade=getattr(ctx, "llm", None),
         aux_task=aux_tasks.get("summary"),
+    )
+    reading_service = ReadingService(
+        db,
+        config,
+        llm_facade=getattr(ctx, "llm", None),
+        aux_task=aux_tasks.get("reading"),
+        summary_aux_task=aux_tasks.get("summary") or "airss_summary",
     )
     scheduler = RSSScheduler(
         ctx=ctx,
@@ -167,8 +171,8 @@ def register(ctx) -> None:
         fetcher=fetcher,
         config=config,
         delivery=delivery,
-        filter_service=filter_service,
         digest_service=digest_service,
+        reading_service=reading_service,
         profile_dir=profile_dir,
         owner_check=lambda: _is_gateway_process(profile_dir),
     )
