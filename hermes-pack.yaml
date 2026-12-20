@@ -19,7 +19,7 @@ plugins:
     ref: 310b72862c02e707e53fc84b53ab6ddda524748f
     subdir: idle-compaction
   - repo: foreveruand/hermes-plugin
-    ref: 310b72862c02e707e53fc84b53ab6ddda524748f
+    ref: 2f8e20c94cae66b8eb5ab72b76305a7596391e00
     subdir: imap-watcher
   - repo: foreveruand/hermes-plugin
     ref: 310b72862c02e707e53fc84b53ab6ddda524748f
