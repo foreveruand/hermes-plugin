@@ -82,6 +82,7 @@ hermes plugins install https://github.com/foreveruand/hermes-plugin/tree/main/ai
 
 - 敏感项（机器人 token、qBittorrent 账号密码、IMAP 口令、RSSHub 访问密钥等）一律通过环境变量或 Hermes 配置注入，代码里的默认值均为占位或空。
 - 路径类默认值（媒体库、录制目录等）是通用占位路径，请按自己的环境修改。
+- `imap-watcher` 优先读取 `<profile>/data/imap-watcher/config.json`，兼容原有的 `<profile>/email_accounts.json`；邮件水位线及去重队列保存在 `<profile>/data/imap-watcher/`，首次启动时沿用原有缓存。已发送的去重记录保留 30 天；推送结果无法确认时，插件不会再次调用 `hermes send`，Hermes 适配器自身的重试策略仍然适用。
 
 ## 脱敏说明
 

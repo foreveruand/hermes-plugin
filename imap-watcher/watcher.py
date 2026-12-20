@@ -9,52 +9,77 @@ Architecture:
 - Primary folder (default INBOX) is monitored in real-time via IMAP IDLE.
 - Auxiliary folders (e.g. Junk, Spam, verification codes / 验证码) are polled
   sequentially over the same connection on IDLE heartbeat timeouts or incoming mail events.
-- Per-folder watermarks (UIDVALIDITY + UID), account-wide Message-ID dedup,
-  age-window filtering, burst protection, strict deduplication, asynchronous
-  notification queue, and clean single-worker lifecycle guarantees.
-- Telegram notifications use HTML formatting with collapsed <blockquote expandable>
-  body, safe truncation, and per-message link-preview suppression.
+- Per-folder watermarks, durable account-wide deduplication, age filtering,
+  burst protection, and a persistent asynchronous notification queue.
+- Telegram notifications use Markdown formatted for rich messages.
 """
 
 from __future__ import annotations
 
 import datetime
 import email
+import errno
 from email.header import decode_header
 import email.utils
-import hashlib
 import html
 import json
 import logging
 import os
 from pathlib import Path
 import queue
-import re
 import socket
-import ssl
 import subprocess
+import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, List, Optional, Set
 
 import imapclient
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+try:
+    from .dedup import Outbox, message_key
+    from .formatter import build_notification
+except ImportError:
+    from dedup import Outbox, message_key
+    from formatter import build_notification
 
 logger = logging.getLogger("imap-watcher")
 
 PLUGIN_PROFILE_DIR = Path(__file__).resolve().parent.parent.parent
-PROFILE_NAME = os.environ.get(
-    "HERMES_PROFILE",
-    PLUGIN_PROFILE_DIR.name if PLUGIN_PROFILE_DIR.parent.name == "profiles" else "default",
+PROFILE_NAME = (
+    PLUGIN_PROFILE_DIR.name if PLUGIN_PROFILE_DIR.parent.name == "profiles"
+    else "default"
 )
-CONFIG_PATH = PLUGIN_PROFILE_DIR / "email_accounts.json"
+DATA_DIR = PLUGIN_PROFILE_DIR / "data" / "imap-watcher"
+CONFIG_PATH = DATA_DIR / "config.json"
 if not CONFIG_PATH.exists():
+    CONFIG_PATH = PLUGIN_PROFILE_DIR / "email_accounts.json"
+if not CONFIG_PATH.exists() and Path(__file__).resolve().parent.parent.name != "plugins":
     env_home = Path(os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")))
     env_profile = os.environ.get("HERMES_PROFILE")
     if env_profile and (env_home / "profiles" / env_profile / "email_accounts.json").exists():
         CONFIG_PATH = env_home / "profiles" / env_profile / "email_accounts.json"
     elif (env_home / "email_accounts.json").exists():
         CONFIG_PATH = env_home / "email_accounts.json"
-STATE_PATH = PLUGIN_PROFILE_DIR / "cache" / "email_state.json"
+STATE_PATH = DATA_DIR / "email_state.json"
+LEGACY_STATE_PATH = PLUGIN_PROFILE_DIR / "cache" / "email_state.json"
+_OUTBOX: Optional[Outbox] = None
+_PROCESS_LOCK = None
+
+
+def _acquire_process_lock(lock_file):
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+
 
 # Special-use folder flags that must never be pushed. Junk/Spam is deliberately
 # NOT excluded so misclassified mail still reaches the user.
@@ -66,9 +91,6 @@ _EXCLUDE_FOLDER_FLAGS: Set[bytes] = {
     b"\\Noselect",
 }
 
-# Telegram hard limit is 4096 UTF-16 units; keep a safety margin so the
-# tag-unaware `hermes send` chunker never splits our HTML tags mid-way.
-_TELEGRAM_SAFE_LIMIT = 4000
 
 # State & In-flight locks
 _STATE_LOCK = threading.RLock()
@@ -87,7 +109,7 @@ _WORKER_GENERATIONS: dict[str, int] = {}                     # account name -> g
 _LIFECYCLE_LOCK = threading.Lock()
 
 # Notification Queue & Worker
-_NOTIFICATION_QUEUE: queue.Queue[Tuple[str, str]] = queue.Queue()
+_NOTIFICATION_QUEUE: queue.Queue = queue.Queue()
 _NOTIFICATION_WORKER: Optional[threading.Thread] = None
 
 # Runtime statuses for /mailstatus
@@ -120,96 +142,6 @@ def _decode_str(raw: str | bytes | None) -> str:
         return "".join(decoded).strip()
     except Exception:
         return str(raw).strip()
-
-
-def _clean_html_text(raw_html: str) -> str:
-    """Convert email HTML to readable plain text.
-
-    Non-content blocks (script/style/head/title/meta/link/noscript) are removed
-    wholesale so their raw source can never leak into the notification as text.
-    """
-    if not raw_html:
-        return ""
-    text = raw_html
-    # HTML comments
-    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
-    # Whole non-content blocks (paired tags)
-    text = re.sub(
-        r"<(script|style|head|title|noscript)\b[^>]*>.*?</\1\s*>",
-        " ",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    # Any leftover (unclosed) non-content / void tags
-    text = re.sub(
-        r"</?(script|style|head|title|meta|link|base|noscript|iframe|svg)\b[^>]*>",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    # Block-level tags -> newline (opening and closing forms)
-    text = re.sub(
-        r"</?\s*(br|p|div|tr|li|h[1-6]|table|thead|tbody|section|article|blockquote|ul|ol|hr)\b[^>]*>",
-        "\n",
-        text,
-        flags=re.IGNORECASE,
-    )
-    # Remaining tags
-    text = re.sub(r"<[^>]+>", "", text)
-    text = html.unescape(text)
-    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in text.splitlines()]
-    result = "\n".join(lines)
-    return re.sub(r"\n{3,}", "\n\n", result).strip()
-
-
-def _clean_plain_text(raw_text: str) -> str:
-    if not raw_text:
-        return ""
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in text.splitlines()]
-    result = "\n".join(lines)
-    return re.sub(r"\n{3,}", "\n\n", result).strip()
-
-
-def _extract_full_body(msg_bytes: bytes, max_len: int = 20000) -> str:
-    """Extract a cleaned, readable body. Truncation to fit Telegram happens later
-    in ``_build_notification`` so HTML tags stay balanced."""
-    try:
-        msg = email.message_from_bytes(msg_bytes)
-        body = ""
-        html_body = ""
-        if msg.is_multipart():
-            for part in msg.walk():
-                ctype = part.get_content_type()
-                disp = str(part.get("Content-Disposition") or "")
-                if "attachment" in disp.lower():
-                    continue
-                if ctype == "text/plain" and not body:
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        charset = part.get_content_charset() or "utf-8"
-                        body = payload.decode(charset, errors="ignore")
-                elif ctype == "text/html" and not html_body:
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        charset = part.get_content_charset() or "utf-8"
-                        html_body = payload.decode(charset, errors="ignore")
-        else:
-            payload = msg.get_payload(decode=True)
-            if payload:
-                charset = msg.get_content_charset() or "utf-8"
-                if msg.get_content_type() == "text/html":
-                    html_body = payload.decode(charset, errors="ignore")
-                else:
-                    body = payload.decode(charset, errors="ignore")
-
-        cleaned_plain = _clean_plain_text(body)
-        cleaned_html = _clean_html_text(html_body)
-        final_text = cleaned_plain or cleaned_html
-        return final_text[:max_len]
-    except Exception as exc:
-        logger.warning(f"Failed to parse body: {exc}")
-        return ""
 
 
 def _parse_email_datetime(raw_date: Any) -> Optional[datetime.datetime]:
@@ -251,68 +183,6 @@ def _is_email_too_old(msg_dt: Optional[datetime.datetime], max_age_hours: float)
     if age_seconds < -600:
         return False
     return age_seconds > (max_age_hours * 3600)
-
-
-def _utf16_len(text: str) -> int:
-    """Length in UTF-16 code units (the unit Telegram uses for its limits)."""
-    return len(text.encode("utf-16-le")) // 2
-
-
-def _truncate_utf16(text: str, max_units: int) -> str:
-    """Truncate to at most ``max_units`` UTF-16 units, preferring a line boundary."""
-    if max_units <= 0:
-        return ""
-    if _utf16_len(text) <= max_units:
-        return text
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _utf16_len(text[:mid]) <= max_units:
-            lo = mid
-        else:
-            hi = mid - 1
-    cut = text[:lo]
-    newline = cut.rfind("\n")
-    if newline > lo * 0.6:
-        cut = cut[:newline]
-    return cut
-
-
-def _build_notification(
-    name: str,
-    folder: str,
-    sender: str,
-    subject: str,
-    date_display: str,
-    body: str,
-    limit: int = _TELEGRAM_SAFE_LIMIT,
-) -> str:
-    """Render the Telegram HTML notification, keeping the whole message under the
-    Telegram limit and the body inside a collapsed expandable blockquote."""
-    esc = html.escape
-    head = (
-        f"📬 <b>新邮件提醒【{esc(name)}】</b>\n\n"
-        f"• <b>发件人</b>: <code>{esc(sender)}</code>\n"
-        f"• <b>主题</b>: <b>{esc(subject)}</b>\n"
-        f"• <b>时间</b>: <code>{esc(date_display)}</code>\n"
-        f"• <b>文件夹</b>: <code>{esc(folder)}</code>\n\n"
-    )
-    if not body:
-        return head + "<i>（无正文内容）</i>"
-
-    open_tag = "<blockquote expandable>"
-    close_tag = "</blockquote>"
-    note = "\n…（正文过长，已截断，完整内容请查看邮箱）"
-
-    esc_body = esc(body)
-    budget = limit - _utf16_len(head) - _utf16_len(open_tag) - _utf16_len(close_tag)
-    if _utf16_len(esc_body) <= budget:
-        return head + open_tag + esc_body + close_tag
-
-    body_budget = budget - _utf16_len(note)
-    if body_budget < 50:
-        body_budget = max(0, budget // 2)
-    return head + open_tag + _truncate_utf16(esc_body, body_budget) + note + close_tag
 
 
 # --------------------------------------------------------------------------- #
@@ -359,12 +229,14 @@ def _load_state() -> dict:
     global _STATE
     with _STATE_LOCK:
         loaded = _empty_state()
-        if STATE_PATH.exists():
+        state_source = STATE_PATH if STATE_PATH.exists() else LEGACY_STATE_PATH
+        if state_source.exists():
             try:
-                with open(STATE_PATH, "r", encoding="utf-8") as f:
+                with open(state_source, "r", encoding="utf-8") as f:
                     loaded = _migrate_state(json.load(f))
             except Exception as exc:
-                logger.warning(f"Error loading state from {STATE_PATH}: {exc}")
+                logger.error("Error loading email state: %s", exc)
+                raise
         _STATE = loaded
 
         _PROCESSED_UIDS.clear()
@@ -386,11 +258,19 @@ def _load_state() -> dict:
 def _save_state():
     with _STATE_LOCK:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = None
         try:
-            with open(STATE_PATH, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_PATH.parent, delete=False) as f:
+                temp_path = f.name
                 json.dump(_STATE, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, STATE_PATH)
         except Exception as exc:
+            if temp_path:
+                Path(temp_path).unlink(missing_ok=True)
             logger.warning(f"Failed to save state to {STATE_PATH}: {exc}")
+            raise
 
 
 def _record_processed_item(
@@ -399,13 +279,8 @@ def _record_processed_item(
     uid: int,
     msg_id: Optional[str],
     uidvalidity: Optional[int],
-) -> bool:
-    """Atomically record a processed item.
-
-    UIDs are tracked per folder (worker_id); Message-IDs are tracked per account
-    so the same email appearing in multiple folders/labels is only pushed once.
-    Returns ``True`` when the Message-ID is new (i.e. the caller should notify).
-    """
+) -> None:
+    """Record folder UIDs and recent account Message-IDs in the state file."""
     with _STATE_LOCK:
         is_new_id = True
         if msg_id:
@@ -420,7 +295,10 @@ def _record_processed_item(
         recent_uids = sorted(uids)[-200:]
         _PROCESSED_UIDS[worker_id] = set(recent_uids)
 
-        recent_msg_ids = list(_PROCESSED_MSG_IDS.get(account_name, set()))[-200:]
+        existing_ids = list((_STATE.get("accounts", {}).get(account_name) or {}).get("recent_msg_ids") or [])
+        if msg_id and is_new_id:
+            existing_ids.append(msg_id)
+        recent_msg_ids = existing_ids[-200:]
         _PROCESSED_MSG_IDS[account_name] = set(recent_msg_ids)
 
         folder_data = _STATE.setdefault("folders", {}).get(worker_id, {})
@@ -436,7 +314,6 @@ def _record_processed_item(
         status = _ACCOUNT_STATUSES.get(worker_id)
         if status is not None:
             status["last_seen_uid"] = last_seen
-        return is_new_id
 
 
 def _get_folder_watermark(state: dict, worker_id: str) -> tuple[int, Optional[int]]:
@@ -552,37 +429,57 @@ def _notification_worker_loop():
                 break
             continue
 
-        target, msg_text = item
-        cmd = ["hermes", "-p", PROFILE_NAME, "send", "--to", target, msg_text]
+        is_alert = isinstance(item, tuple)
+        delivery = item if is_alert else _OUTBOX.begin(item)
+        if not delivery:
+            _NOTIFICATION_QUEUE.task_done()
+            continue
+        target, msg_text = delivery
+        cmd = ["hermes", "-p", PROFILE_NAME, "send", "--json", "--to", target, "--file", "-"]
         env = os.environ.copy()
         env["HERMES_PROFILE"] = PROFILE_NAME
         env["HERMES_HOME"] = str(PLUGIN_PROFILE_DIR)
 
         for attempt in range(1, 4):
+            status = "unknown"
             try:
                 res = subprocess.run(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    input=msg_text,
                     text=True,
                     timeout=60,
                     env=env,
                 )
-                if res.returncode == 0:
+                try:
+                    result = json.loads(res.stdout)
+                except (ValueError, TypeError):
+                    result = {}
+                if result.get("delivery_unconfirmed"):
+                    logger.warning("Email notification delivery was not confirmed; not retrying")
+                    break
+                if res.returncode == 0 and result.get("success") and not result.get("error"):
+                    status = "sent"
                     logger.info("Email notification delivered successfully via hermes send")
                     break
-                else:
-                    logger.warning(
-                        f"hermes send attempt {attempt}/3 failed (exit {res.returncode}): {res.stderr.strip()}"
-                    )
-                    if attempt < 3:
-                        time.sleep(2)
-            except Exception as exc:
-                logger.error(f"Exception executing hermes send attempt {attempt}/3: {exc}")
+                if result.get("retryable") is not True:
+                    logger.warning("Email notification delivery outcome is unknown; not retrying")
+                    break
+                status = "failed"
                 if attempt < 3:
                     time.sleep(2)
-        else:
-            logger.error(f"Failed to deliver notification to {target} after 3 attempts")
+            except FileNotFoundError:
+                status = "failed"
+                logger.error("hermes executable is unavailable")
+                break
+            except Exception as exc:
+                logger.warning("Email notification delivery outcome is unknown (%s); not retrying", type(exc).__name__)
+                break
+        if not is_alert:
+            _OUTBOX.finish(item, status)
+        if status != "sent":
+            logger.warning("Email notification finished with status %s", status)
         _NOTIFICATION_QUEUE.task_done()
     logger.info("Notification worker loop stopped")
 
@@ -623,8 +520,11 @@ def _check_and_process_folder(
         )
         all_uids = c.search(["ALL"])
         last_seen_uid = max(all_uids) if all_uids else 0
+        with _STATE_LOCK:
+            _STATE.get("folders", {}).pop(worker_id, None)
+            _PROCESSED_UIDS.pop(worker_id, None)
         _record_processed_item(worker_id, name, last_seen_uid, None, curr_uidvalidity)
-    elif last_seen_uid <= 0:
+    elif worker_id not in state.get("folders", {}):
         all_uids = c.search(["ALL"])
         last_seen_uid = max(all_uids) if all_uids else 0
         _record_processed_item(worker_id, name, last_seen_uid, None, curr_uidvalidity)
@@ -706,27 +606,13 @@ def _check_and_process_folder(
                 _ACCOUNT_STATUSES[worker_id]["last_seen_uid"] = last_seen_uid
                 continue
 
-            raw_msg_id = ""
-            if envelope and envelope.message_id:
-                raw_msg_id = _decode_str(envelope.message_id)
-            if not raw_msg_id:
-                raw_sub = envelope.subject.decode(errors="ignore") if (envelope and envelope.subject) else ""
-                fp_raw = f"{name}:{folder}:{raw_sub}:{internal_date}:{uid}"
-                raw_msg_id = f"fp:{hashlib.sha256(fp_raw.encode()).hexdigest()[:24]}"
-
-            # Atomically persist watermark + dedup
-            is_new = _record_processed_item(worker_id, name, uid, raw_msg_id, curr_uidvalidity)
-            last_seen_uid = max(last_seen_uid, uid)
-            _ACCOUNT_STATUSES[worker_id]["last_seen_uid"] = last_seen_uid
-
-            if not is_new:
-                logger.info(f"[{worker_id}] 检测到已处理邮件指纹 {raw_msg_id}，跳过 UID {uid}")
-                continue
-
             body_fetch = c.fetch([uid], ["BODY.PEEK[]"])
             raw_body = b""
             if uid in body_fetch:
                 raw_body = body_fetch[uid].get(b"BODY[]") or body_fetch[uid].get(b"BODY.PEEK[]") or b""
+            if not raw_body:
+                raise RuntimeError("IMAP returned no message body")
+            raw_msg_id = _decode_str(envelope.message_id) if envelope and envelope.message_id else ""
 
             subject = "无主题"
             sender = "未知发件人"
@@ -743,21 +629,28 @@ def _check_and_process_folder(
                     mail_addr = f"{mbox}@{host_p}" if host_p else mbox
                     sender = f"{name_part} <{mail_addr}>" if name_part else mail_addr
 
-            full_body = _extract_full_body(raw_body)
-            msg_text = _build_notification(
+            msg_text = build_notification(
                 name=name,
                 folder=folder,
                 sender=sender,
                 subject=subject,
                 date_display=date_display,
-                body=full_body,
+                raw_email=raw_body,
             )
 
             if target:
-                _NOTIFICATION_QUEUE.put((target, msg_text))
-                logger.info(f"[{worker_id}] 成功入队新邮件提醒: UID {uid} - {subject}")
+                key = message_key(name, raw_msg_id, raw_body)
+                if _OUTBOX.enqueue(key, target, msg_text):
+                    _NOTIFICATION_QUEUE.put(key)
+                    logger.info("[%s] 新邮件提醒已入队 UID %s", worker_id, uid)
+                else:
+                    logger.info("[%s] 邮件已处理，跳过 UID %s", worker_id, uid)
             else:
                 logger.warning(f"[{worker_id}] 检测到新邮件但未配置推送目标 (target 为空)，跳过推送")
+
+            _record_processed_item(worker_id, name, uid, raw_msg_id or None, curr_uidvalidity)
+            last_seen_uid = max(last_seen_uid, uid)
+            _ACCOUNT_STATUSES[worker_id]["last_seen_uid"] = last_seen_uid
 
         finally:
             with _IN_FLIGHT_LOCK:
@@ -886,7 +779,7 @@ def _run_account_worker(
                 if has_idle:
                     c.idle()
                     # Heartbeat unblocks periodically (default 30s) or on new mail events
-                    responses = c.idle_check(timeout=idle_heartbeat)
+                    c.idle_check(timeout=idle_heartbeat)
                     c.idle_done()
                 else:
                     for _ in range(int(idle_heartbeat)):
@@ -972,8 +865,12 @@ def _run_account_worker(
 
 
 def start_watcher():
-    global _NOTIFICATION_WORKER
+    global _NOTIFICATION_WORKER, _OUTBOX, _PROCESS_LOCK
     stop_watcher()
+
+    if _PROCESS_LOCK is not None:
+        logger.error("Previous IMAP watcher is still stopping; refusing to start another")
+        return
 
     _STOP_EVENT.clear()
 
@@ -981,18 +878,38 @@ def start_watcher():
         logger.warning(f"Config file not found: {CONFIG_PATH}")
         return
 
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_file = open(DATA_DIR / "watcher.lock", "a+")
+    try:
+        _acquire_process_lock(lock_file)
+    except OSError as exc:
+        lock_file.close()
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            logger.warning("Another IMAP watcher owns this profile; skipping startup")
+            return
+        raise
+    _PROCESS_LOCK = lock_file
 
-    target = cfg.get("target", "")
-    if not target:
-        logger.warning(
-            "No notification target configured in email_accounts.json ('target' field missing). Notifications will be skipped."
-        )
-    global_max_age = float(cfg.get("max_age_hours", 24))
-    global_max_batch = int(cfg.get("max_batch_push", 5))
-
-    _load_state()
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        target = cfg.get("target", "")
+        if not target:
+            logger.warning("No notification target configured; notifications will be skipped")
+        global_max_age = float(cfg.get("max_age_hours", 24))
+        global_max_batch = int(cfg.get("max_batch_push", 5))
+        state = _load_state()
+        _OUTBOX = Outbox(DATA_DIR / "notifications.sqlite3")
+        _OUTBOX.migrate_ids(state.get("accounts", {}))
+        _OUTBOX.recover()
+        if not STATE_PATH.exists():
+            _save_state()
+        for (key,) in _OUTBOX.pending():
+            _NOTIFICATION_QUEUE.put(key)
+    except Exception:
+        _PROCESS_LOCK.close()
+        _PROCESS_LOCK = None
+        raise
 
     if _NOTIFICATION_WORKER is None or not _NOTIFICATION_WORKER.is_alive():
         _NOTIFICATION_WORKER = threading.Thread(
@@ -1023,12 +940,12 @@ def start_watcher():
 
 
 def stop_watcher():
-    global _NOTIFICATION_WORKER
+    global _NOTIFICATION_WORKER, _PROCESS_LOCK
     _STOP_EVENT.set()
 
     with _LIFECYCLE_LOCK:
         # Forcefully terminate socket connections to unblock idle_check immediately
-        for name, client in list(_ACTIVE_CLIENTS.items()):
+        for client in list(_ACTIVE_CLIENTS.values()):
             try:
                 if client and hasattr(client, "_imap") and client._imap and client._imap.sock:
                     try:
@@ -1040,16 +957,22 @@ def stop_watcher():
                 pass
         _ACTIVE_CLIENTS.clear()
 
-        # Join account worker threads with brief timeout
-        for name, t in list(_ACTIVE_WORKERS.items()):
-            if t.is_alive():
-                t.join(timeout=2.0)
-        _ACTIVE_WORKERS.clear()
+        workers = list(_ACTIVE_WORKERS.values())
         _WORKER_GENERATIONS.clear()
 
+    for t in workers:
+        if t.is_alive():
+            t.join(timeout=35.0)
     if _NOTIFICATION_WORKER and _NOTIFICATION_WORKER.is_alive():
-        _NOTIFICATION_WORKER.join(timeout=2.0)
+        _NOTIFICATION_WORKER.join(timeout=65.0)
+    if any(t.is_alive() for t in workers) or (_NOTIFICATION_WORKER and _NOTIFICATION_WORKER.is_alive()):
+        logger.error("IMAP watcher is still stopping; keeping profile lock")
+        return
+    _ACTIVE_WORKERS.clear()
     _NOTIFICATION_WORKER = None
+    if _PROCESS_LOCK is not None:
+        _PROCESS_LOCK.close()
+        _PROCESS_LOCK = None
 
     logger.info("IMAP watcher threads stopped cleanly")
 
