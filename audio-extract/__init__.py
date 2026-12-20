@@ -79,7 +79,7 @@ def register(ctx: Any) -> None:
         )
         logger.info("Registered audio-extract slash commands: /vclip, /auex, /subsync, /audiosearch, /audiojobs, /audiotasks, /vclipstatus")
 
-    # 3. Register Telegram inline-keyboard UI for /auex multi-select
+    # 3. Register Telegram inline-keyboard UI for file selection
     if hasattr(ctx, "register_telegram_handler"):
         ctx.register_telegram_handler(
             lambda native, adapter: wire_telegram_handlers(native, adapter, cfg)

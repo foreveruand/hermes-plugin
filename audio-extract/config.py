@@ -89,8 +89,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "tasks_dir": str(DATA_DIR / "tasks"),
     # Livestream recordings: /vclip publishes the clipped segment under
-    # <record_dir>/upload and then removes the source plus its Emby sidecars.
+    # <record_dir>/upload; cleanup can be disabled independently.
     "record_dir": "/mnt/media/record",
+    "record_cleanup_source": True,
     # Behaviour of the periodic index scan (scripts/refresh_media_index.sh):
     # newly indexed media without a subtitle/lyric sidecar is extracted for Whisper
     # once it looks fully written. See core.AUTO_EXTRACT_DEFAULTS.
@@ -153,7 +154,7 @@ def load_config(ctx: Any = None) -> dict[str, Any]:
 
     # 2. Context overrides if provided by Hermes plugin manager
     if ctx is not None and hasattr(ctx, "get_config"):
-        for key in ("out_dir", "scan_dirs", "db_path", "jobs_dir", "index_extensions", "tasks_dir", "record_dir", "auto_extract", "index_guard"):
+        for key in ("out_dir", "scan_dirs", "db_path", "jobs_dir", "index_extensions", "tasks_dir", "record_dir", "record_cleanup_source", "auto_extract", "index_guard"):
             val = ctx.get_config(key, None)
             if val is not None:
                 cfg[key] = val

@@ -11,14 +11,14 @@ from typing import Any
 
 try:
     from .config import DEFAULT_CONFIG
-    from .core import is_record_source, list_active_jobs, parse_interval, record_upload_path, resolve_target_file, resolve_target_files, search_candidates, search_files, sync_subtitles_once
+    from .core import is_record_source, list_active_jobs, parse_interval, record_upload_path, resolve_target_files, search_candidates, search_files, sync_subtitles_once
     from .tasks import get_originating_delivery_target, list_recent_tasks, load_task, submit_task
-    from .telegram_ui import get_pending, has_bot, register_pending, send_selection_prompt
+    from .telegram_ui import get_pending, has_bot, pop_pending, register_pending, send_selection_prompt
 except ImportError:
     from config import DEFAULT_CONFIG
-    from core import is_record_source, list_active_jobs, parse_interval, record_upload_path, resolve_target_file, resolve_target_files, search_candidates, search_files, sync_subtitles_once
+    from core import is_record_source, list_active_jobs, parse_interval, record_upload_path, resolve_target_files, search_candidates, search_files, sync_subtitles_once
     from tasks import get_originating_delivery_target, list_recent_tasks, load_task, submit_task
-    from telegram_ui import get_pending, has_bot, register_pending, send_selection_prompt
+    from telegram_ui import get_pending, has_bot, pop_pending, register_pending, send_selection_prompt
 
 logger = logging.getLogger("audio-extract")
 
@@ -40,7 +40,7 @@ class AudioExtractCommands:
     def __init__(self, cfg: dict[str, Any]):
         self.cfg = cfg
 
-    def handle_vclip(self, raw_args: str) -> str:
+    async def handle_vclip(self, raw_args: str) -> str | None:
         """Handle /vclip slash command."""
         text = raw_args.strip()
         if not text or text in ("-h", "--help", "help"):
@@ -57,7 +57,7 @@ class AudioExtractCommands:
                 "• `--sync`: 同步等待完成并返回结果\n\n"
                 "**录播目录** (`record_dir`):\n"
                 "• 剪辑产物直接放入 `<录播目录>/upload/`，沿用原文件名\n"
-                "• 剪辑成功后删除源录播文件及其 nfo / poster / mobile 关联文件\n\n"
+                "• `record_cleanup_source` 控制剪辑成功后是否删除源文件及关联文件\n\n"
                 "*提示: 剪辑任务将在后台运行，完成后自动发送通知，不再受 30 秒超时限制。*"
             )
 
@@ -126,30 +126,61 @@ class AudioExtractCommands:
                 "或 `/vclip <目标> 00:01:00-00:02:30`"
             )
 
-        # Resolve target
-        resolved = resolve_target_file(target, self.cfg)
-        if not resolved:
+        target_path = Path(target).expanduser()
+        if target_path.is_file():
+            candidates = [target_path.resolve()]
+        elif target_path.is_dir():
+            candidates = await asyncio.to_thread(resolve_target_files, target, self.cfg)
+        else:
+            candidates = await asyncio.to_thread(
+                search_candidates, target, self.cfg, _MAX_CANDIDATES, False
+            )
+        if not candidates:
             return (
                 f"❌ 未找到匹配的媒体文件: `{target}`\n"
                 "可先使用 `/audiosearch <关键词>` 确认库中是否存在该文件。"
             )
 
-        # Livestream recordings get the move_clip.sh workflow: the clipped segment is
-        # published from <record_dir>/upload and the source plus its Emby sidecars are
-        # removed once the clip has been written. An explicit --out overrides the
-        # destination but not the cleanup.
+        delivery_target = get_originating_delivery_target()
+        clip_options = {
+            "start_time": start_time, "end_time": end_time, "interval": interval,
+            "out_path": out_path, "reencode": reencode, "sync_mode": sync_mode,
+            "delivery_target": delivery_target,
+        }
+        if len(candidates) > 1:
+            chat_id = _session_chat_id()
+            if has_bot() and chat_id:
+                token = register_pending(
+                    chat_id, delivery_target, target, candidates, "", False,
+                    clip_submit=self._submit_clip, clip_options=clip_options,
+                )
+                entry = get_pending(token)
+                if entry is not None and await send_selection_prompt(chat_id, token, entry):
+                    return None
+                pop_pending(token)
+            return self._format_candidate_list(target, candidates) + (
+                "\n请重新发送 `/vclip \"完整文件路径\" 开始时间 结束时间`，并保留所需选项。"
+            )
+
+        return await asyncio.to_thread(self._submit_clip, target, candidates[0], **clip_options)
+
+    def _submit_clip(
+        self, target: str, resolved: Path, start_time: str, end_time: str,
+        interval: str, out_path: str, reencode: bool, sync_mode: bool,
+        delivery_target: str,
+    ) -> str:
+        resolved = Path(resolved)
         record_source = is_record_source(resolved, self.cfg)
         if record_source and not out_path:
             out_path = str(record_upload_path(resolved, self.cfg))
 
-        delivery_target = get_originating_delivery_target()
         params = {
             "start": start_time,
             "end": end_time,
             "interval": interval,
             "out": out_path,
             "reencode": reencode,
-            "cleanup_source": record_source,
+            "cleanup_source": record_source and self.cfg.get("record_cleanup_source", True),
         }
 
         task = submit_task(
@@ -187,8 +218,8 @@ class AudioExtractCommands:
                 time.sleep(0.5)
 
         record_line = (
-            "• **录播处理**: 输出到 `upload/`，完成后删除源文件及关联 nfo/poster\n"
-            if record_source
+            "• **录播处理**: 剪辑完成后删除源文件及关联文件\n"
+            if params["cleanup_source"]
             else ""
         )
 
@@ -314,7 +345,7 @@ class AudioExtractCommands:
     @staticmethod
     def _format_candidate_list(target: str, candidates: list[Path]) -> str:
         """Fallback (no Telegram bot): list the keyword matches so the user can re-target."""
-        lines = [f"🎵 关键词 `{target}` 命中 {len(candidates)} 个文件，请指定要处理的目标：\n"]
+        lines = [f"关键词 `{target}` 命中 {len(candidates)} 个文件，请指定要处理的目标：\n"]
         for i, p in enumerate(candidates, 1):
             lines.append(f"**{i}.** `{p.name}`\n   路径: `{p}`")
         lines.append("\n💡 可改用更精确的关键词，或直接传入完整文件路径 / 目录。")

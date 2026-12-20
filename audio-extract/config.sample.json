@@ -16,5 +16,6 @@
     ".flac"
   ],
   "tasks_dir": "tasks",
-  "record_dir": "/mnt/media/record"
+  "record_dir": "/mnt/media/record",
+  "record_cleanup_source": true
 }

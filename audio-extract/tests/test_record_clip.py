@@ -179,6 +179,27 @@ def test_record_task_keeps_source_when_clip_fails():
         assert not (record_dir / "upload" / src.name).exists()
 
 
+def test_record_task_keeps_source_when_cleanup_disabled():
+    with tempfile.TemporaryDirectory() as td:
+        record_dir, cfg = _make_record(Path(td))
+        src = record_dir / "show.mkv"
+        src.write_bytes(b"source")
+        poster = record_dir / "show-poster.jpg"
+        poster.write_bytes(b"poster")
+        output = core.record_upload_path(src, cfg)
+        task = tasks.Task(
+            id="clip_3", type="clip", status="pending", target=src.name,
+            resolved_path=str(src),
+            params={"start": "00:00:10", "end": "00:00:20", "out": str(output), "cleanup_source": False},
+        )
+        run, _ = _fake_run(b"clip")
+        with mock.patch("core.subprocess.run", side_effect=run):
+            tasks._run_task_body(task, cfg)
+        assert output.read_bytes() == b"clip"
+        assert src.read_bytes() == b"source"
+        assert poster.read_bytes() == b"poster"
+
+
 if __name__ == "__main__":
     for name in sorted(n for n in globals() if n.startswith("test_")):
         globals()[name]()

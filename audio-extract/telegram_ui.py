@@ -1,4 +1,4 @@
-"""Telegram inline-button UI for interactive multi-select audio extraction (/auex).
+"""Telegram inline-button UI for audio extraction and video clipping selections.
 
 When a keyword search matches several files the ``/auex`` command can no longer
 guess a single target. It registers a *pending selection* here and sends an
@@ -11,6 +11,7 @@ which is where both the command handler and the callback handler run.
 from __future__ import annotations
 
 import html
+import asyncio
 import logging
 import threading
 import time
@@ -55,6 +56,8 @@ def register_pending(
     candidates: list[Any],
     fmt: str,
     no_job: bool,
+    clip_submit: Any = None,
+    clip_options: Optional[dict[str, Any]] = None,
 ) -> str:
     """Store a fresh candidate list and return its short selection token."""
     token = uuid.uuid4().hex[:8]
@@ -70,6 +73,8 @@ def register_pending(
             "fmt": fmt,
             "no_job": no_job,
             "created_at": now,
+            "clip_submit": clip_submit,
+            "clip_options": clip_options,
         }
     return token
 
@@ -91,6 +96,8 @@ def toggle_pending(token: str, idx: int) -> Optional[dict[str, Any]]:
             if idx in entry["selected"]:
                 entry["selected"].discard(idx)
             else:
+                if entry.get("clip_submit"):
+                    entry["selected"].clear()
                 entry["selected"].add(idx)
         return entry
 
@@ -108,19 +115,22 @@ def render_text(entry: dict[str, Any]) -> str:
     """Render the selection prompt as Telegram-allowed HTML."""
     total = len(entry["files"])
     selected = len(entry["selected"])
+    is_clip = bool(entry.get("clip_submit"))
     lines = [
-        f"🎵 <b>找到 {total} 个匹配文件</b>",
+        f"{'🎬' if is_clip else '🎵'} <b>找到 {total} 个匹配文件</b>",
+        "请选择要剪辑的文件（单选）：" if is_clip else
         f"请选择要提取音频的文件（可多选，已选 <b>{selected}</b> 个）：",
         "",
     ]
     for i, f in enumerate(entry["files"]):
         mark = "✅" if i in entry["selected"] else "⬜"
-        lines.append(f"{mark} {i + 1}. <code>{html.escape(Path(f).name)}</code>")
+        lines.append(f"{mark} {i + 1}. <code>{html.escape(f if is_clip else Path(f).name)}</code>")
     lines.append("")
-    lines.append(
-        f"格式: <code>{html.escape(entry['fmt'])} (16kHz 单声道)</code> · "
-        f"注册任务: <code>{'否' if entry['no_job'] else '是 (.jobs)'}</code>"
-    )
+    if not is_clip:
+        lines.append(
+            f"格式: <code>{html.escape(entry['fmt'])} (16kHz 单声道)</code> · "
+            f"注册任务: <code>{'否' if entry['no_job'] else '是 (.jobs)'}</code>"
+        )
     return "\n".join(lines)
 
 
@@ -140,7 +150,7 @@ def build_keyboard(token: str, entry: dict[str, Any]) -> Any:
         )
     rows.append(
         [
-            InlineKeyboardButton("🚀 开始提取", callback_data=f"{CALLBACK_PREFIX}c:{token}"),
+            InlineKeyboardButton("🚀 开始剪辑" if entry.get("clip_submit") else "🚀 开始提取", callback_data=f"{CALLBACK_PREFIX}c:{token}"),
             InlineKeyboardButton("✖ 取消", callback_data=f"{CALLBACK_PREFIX}x:{token}"),
         ]
     )
@@ -204,7 +214,7 @@ def wire_telegram_handlers(native_app: Any, adapter: Any, cfg: dict[str, Any]) -
         if action == "t" and len(parts) == 3 and parts[2].isdigit():
             entry = get_pending(token)
             if entry is None:
-                await query.answer("⚠️ 该选择已过期，请重新发送 /auex")
+                await query.answer("⚠️ 该选择已过期，请重新发送命令")
                 return
             if not _same_chat(query, entry):
                 await query.answer("⚠️ 无权操作")
@@ -233,10 +243,20 @@ def wire_telegram_handlers(native_app: Any, adapter: Any, cfg: dict[str, Any]) -
             if not selected:
                 await query.answer("请先选择至少一个文件", show_alert=True)
                 return
-            pop_pending(token)
+            entry = pop_pending(token)
+            if entry is None:
+                await query.answer("⚠️ 该选择已过期或已处理")
+                return
             await query.answer("已提交")
             selected_files = [entry["files"][i] for i in selected]
             try:
+                if entry.get("clip_submit"):
+                    result = await asyncio.to_thread(
+                        entry["clip_submit"], entry["keyword"], Path(selected_files[0]),
+                        **entry["clip_options"],
+                    )
+                    await query.edit_message_text(result)
+                    return
                 task = submit_task(
                     task_type="extract",
                     target=entry["keyword"],
@@ -269,7 +289,7 @@ def wire_telegram_handlers(native_app: Any, adapter: Any, cfg: dict[str, Any]) -
             pop_pending(token)
             await query.answer("已取消")
             try:
-                await query.edit_message_text("✖ 已取消本次音频提取选择。")
+                await query.edit_message_text("✖ 已取消本次文件选择。")
             except Exception as exc:
                 logger.debug("edit cancel message failed: %s", exc)
             return

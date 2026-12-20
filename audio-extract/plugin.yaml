@@ -1,5 +1,5 @@
 name: audio-extract
-version: "1.2.2"
+version: "1.2.3"
 description: "Lossless video clipping, Whisper audio extraction, and subtitle sync for Hermes Agent."
 author: "custom"
 provides_tools:
@@ -29,7 +29,10 @@ config_schema:
     description: "Directory storing background task records and execution logs"
   record_dir:
     type: string
-    description: "Livestream recording directory: /vclip publishes clips to <record_dir>/upload and then removes the source plus its nfo/poster/mobile sidecars"
+    description: "Livestream recording directory: /vclip publishes clips to <record_dir>/upload"
+  record_cleanup_source:
+    type: boolean
+    description: "Delete the recording and its nfo/poster/mobile sidecars after successful clipping (default true)"
   auto_extract:
     type: object
     description: "Periodic-scan auto extraction: enabled, format, settle_seconds (file must be untouched this long), sample_wait_seconds, batch_size, max_per_scan, max_seconds_per_scan (defer leftovers past this wall-clock cap), exclude_paths (directory prefixes never auto-extracted), delivery_target (e.g. telegram:123456 for completion briefings)"
