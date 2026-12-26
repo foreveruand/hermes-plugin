@@ -777,17 +777,23 @@
     ".airss-focus-group-head{padding:2px 1px}",
     ".airss-focus-group-name{font-size:1.05rem;font-weight:700}",
     ".airss-focus-group-count,.airss-focus-meta{font-size:.78rem;opacity:.68}",
-    ".airss-focus-event{border:1px solid rgba(127,127,127,.28);border-radius:11px;background:rgba(127,127,127,.045);overflow:hidden}",
+    ".airss-focus-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:10px;align-items:start}",
+    ".airss-focus-event{min-width:0;border:1px solid rgba(127,127,127,.28);border-radius:11px;background:rgba(127,127,127,.045);overflow:hidden;overflow-wrap:anywhere}",
     ".airss-focus-event[data-read=true]{opacity:.72}",
     ".airss-focus-event-head{padding:11px 12px 4px}",
     ".airss-focus-event-title{font-size:1rem;font-weight:700;line-height:1.5;flex:1;min-width:160px}",
     ".airss-focus-score{font-variant-numeric:tabular-nums;font-size:.78rem;font-weight:700;border-radius:999px;padding:2px 8px;background:rgba(76,145,220,.16)}",
-    ".airss-focus-summary{padding:5px 12px 10px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}",
+    ".airss-focus-summary{display:block;width:calc(100% - 24px);margin:3px 12px 7px;padding:0;border:0;background:none;color:inherit;font:inherit;font-size:.88rem;line-height:1.6;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer}",
+    ".airss-focus-summary[aria-expanded=false]{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal}",
+    ".airss-focus-source{margin:0 12px 9px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}",
+    ".airss-focus-event-foot .airss-focus-btn{font-size:.78rem;padding:3px 6px}",
     ".airss-focus-event-foot{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:0 12px 10px}",
     ".airss-focus-reports{border-top:1px solid rgba(127,127,127,.2);padding:5px 12px 10px;display:flex;flex-direction:column;gap:2px}",
-    ".airss-focus-report{display:flex;align-items:center;gap:8px;text-align:left;border:0;border-radius:6px;padding:7px 5px;background:transparent;color:inherit;font:inherit;cursor:pointer}",
+    ".airss-focus-report{display:flex;flex-direction:column;gap:4px;min-width:0;text-align:left;border:0;border-radius:6px;padding:7px 5px;background:transparent;color:inherit;font:inherit;cursor:pointer}",
     ".airss-focus-report:hover{background:rgba(127,127,127,.1)}",
-    ".airss-focus-report-title{flex:1;min-width:0;line-height:1.45}",
+    ".airss-focus-report-title{white-space:normal;overflow-wrap:anywhere;line-height:1.45}",
+    ".airss-focus-report-info{display:flex;align-items:center;gap:8px;white-space:nowrap}",
+    ".airss-focus-report-source{min-width:0;overflow:hidden;text-overflow:ellipsis}",
     ".airss-focus-report-state{font-size:.73rem;white-space:nowrap;opacity:.66}",
     ".airss-focus-settings{display:flex;flex-direction:column;gap:12px;margin-top:3px}",
     ".airss-focus-settings-card{border:1px solid rgba(127,127,127,.28);border-radius:10px;padding:12px;background:rgba(127,127,127,.045)}",
@@ -797,7 +803,7 @@
     ".airss-focus-input{box-sizing:border-box;width:100%;max-width:220px;border:1px solid rgba(127,127,127,.4);border-radius:7px;background:var(--background,#1c1c1e);color:inherit;padding:7px 8px;font:inherit}",
     ".airss-focus-group-settings{display:flex;flex-direction:column;gap:9px;padding:10px 0;border-top:1px solid rgba(127,127,127,.18)}",
     ".airss-focus-error{color:var(--destructive,#d33);font-size:.84rem}",
-    "@media(max-width:600px){.airss-focus-head{align-items:flex-start}.airss-focus-actions{width:100%;margin-left:0}.airss-focus-event-head{align-items:flex-start}.airss-focus-report{align-items:flex-start}.airss-focus-input{max-width:none}}",
+    "@media(max-width:600px){.airss-focus-head{align-items:flex-start}.airss-focus-actions{width:100%;margin-left:0}.airss-focus-event-head{align-items:flex-start}.airss-focus-input{max-width:none}}",
   ].join("\n");
 
   (function injectReaderCSS() {
@@ -1821,7 +1827,7 @@
       return {
         current: {
           alive: true, request: 0, data: null, nodes: {}, seen: {}, busy: {},
-          collapsed: {}, reportStates: {}, lastY: null, suppressUntil: 0,
+          collapsed: {}, lastY: null, suppressUntil: 0,
           markReports: null, scan: null,
         },
       };
@@ -1885,40 +1891,16 @@
     function syncCollapse(groups) {
       var current = box.current;
       var previousCollapsed = current.collapsed || {};
-      var previousReports = current.reportStates || {};
       var nextCollapsed = {};
-      var nextReports = {};
       allEvents(groups).forEach(function (event) {
         var eventId = String(event.id);
-        var reports = event.reports || [];
-        var oldStates = previousReports[eventId] || null;
-        var states = {};
-        var freshUnread = false;
-        reports.forEach(function (report) {
-          var id = String(report.id);
-          var isRead = reportRead(report);
-          states[id] = isRead;
-          if (!isRead && (!oldStates || oldStates[id] !== false)) freshUnread = true;
-        });
-        nextReports[eventId] = states;
-        var allRead = reports.length > 0 && reports.every(reportRead);
-        var oldReportIds = oldStates ? Object.keys(oldStates) : [];
-        var previouslyAllRead = oldReportIds.length > 0 && oldReportIds.every(function (id) {
-          return oldStates[id] === true;
-        });
-        if (allRead && (previousCollapsed[eventId] === undefined || !oldReportIds.length || !previouslyAllRead)) {
-          nextCollapsed[eventId] = true;
-        }
-        else if (allRead) nextCollapsed[eventId] = previousCollapsed[eventId];
-        else if (previousCollapsed[eventId] === undefined || freshUnread) nextCollapsed[eventId] = false;
-        else nextCollapsed[eventId] = previousCollapsed[eventId];
+        nextCollapsed[eventId] = previousCollapsed[eventId] !== false;
       });
       var changed = Object.keys(nextCollapsed).some(function (id) {
         return previousCollapsed[id] !== nextCollapsed[id];
       });
       if (current.data && changed) preserveViewport();
       current.collapsed = nextCollapsed;
-      current.reportStates = nextReports;
       setCollapsed(nextCollapsed);
     }
 
@@ -2132,7 +2114,7 @@
         var eventId = String(event.id);
         var reports = event.reports || [];
         var unread = reports.filter(function (report) { return !reportRead(report); });
-        var isCollapsed = !!collapsed[eventId];
+        var isCollapsed = collapsed[eventId] !== false;
         var sources = Array.isArray(event.sources) ? event.sources.filter(function (source) {
           return typeof source === "string" && source;
         }) : [];
@@ -2140,6 +2122,7 @@
           sources = reports.map(function (report) { return report.subscription_name || ""; })
             .filter(function (source, index, list) { return source && list.indexOf(source) === index; });
         }
+        var sourceLine = [sources.join("、"), event.last_report_at && fmtDateValue(event.last_report_at)].filter(Boolean).join(" · ");
         return el("article", {
           key: eventId,
           className: "airss-focus-event",
@@ -2152,22 +2135,20 @@
         },
           el("div", { className: "airss-focus-event-head" },
             el("div", { className: "airss-focus-event-title" }, event.title || "（无标题）"),
-            event.score != null ? el("span", { className: "airss-focus-score" }, Number(event.score) + " 分") : null,
-            el("button", {
-              type: "button", className: "airss-focus-btn",
-              "aria-expanded": isCollapsed ? "false" : "true",
-              onClick: function () { toggleEvent(eventId); },
-            }, isCollapsed ? "展开报道" : "收起报道")
+            event.score != null ? el("span", { className: "airss-focus-score" }, Number(event.score) + " 分") : null
           ),
-          event.summary ? el("div", { className: "airss-focus-summary" }, event.summary)
+          event.summary ? el(FocusSummary, { text: event.summary, beforeToggle: function () { preserveViewport(eventId); } })
             : el("div", { className: "airss-focus-summary airss-focus-meta" }, "暂无事件概况"),
+          sourceLine ? el("div", { className: "airss-focus-meta airss-focus-source", title: sourceLine }, sourceLine) : null,
           el("div", { className: "airss-focus-event-foot" },
-            el("span", { className: "airss-focus-meta" },
-              "来源：" + (sources.length ? sources.join("、") : "暂无")),
-            event.last_report_at ? el("span", { className: "airss-focus-meta" }, fmtDateValue(event.last_report_at)) : null,
-            el("span", { className: "airss-focus-meta" }, "报道 " + reports.length + " 篇 · 未读 " + unread.length),
+            el("button", {
+              type: "button", className: "airss-focus-btn", disabled: !reports.length,
+              "aria-expanded": !isCollapsed,
+              onClick: function () { toggleEvent(eventId); },
+            }, (isCollapsed ? "› 相关报道 " : "⌄ 收起报道 ") + reports.length),
+            el("span", { className: "airss-focus-meta" }, unread.length + " 未读"),
             unread.length ? el("button", {
-              type: "button", className: "airss-focus-btn",
+              type: "button", className: "airss-focus-btn", style: { marginLeft: "auto" },
               onClick: function () {
                 markReports(unread.map(function (report) { return report.id; }), eventId);
               },
@@ -2182,9 +2163,13 @@
                 onClick: function () { openArticle(report); },
               },
                 el("span", { className: "airss-focus-report-title" }, report.title || "（无标题）"),
-                report.subscription_name ? el("span", { className: "airss-focus-meta" }, report.subscription_name) : null,
-                report.fetched_at ? el("span", { className: "airss-focus-meta" }, fmtDateValue(report.fetched_at)) : null,
-                el("span", { className: "airss-focus-report-state" }, reportRead(report) ? "已读" : "未读")
+                el("span", { className: "airss-focus-report-info" },
+                  report.subscription_name ? el("span", {
+                    className: "airss-focus-meta airss-focus-report-source", title: report.subscription_name,
+                  }, report.subscription_name) : null,
+                  report.fetched_at ? el("span", { className: "airss-focus-meta" }, fmtDateValue(report.fetched_at)) : null,
+                  el("span", { className: "airss-focus-report-state" }, reportRead(report) ? "已读" : "未读")
+                )
               );
             }) : el("div", { className: "airss-focus-meta" }, "暂无可展开的独立报道")
           ) : null
@@ -2195,7 +2180,7 @@
           el("span", { className: "airss-focus-group-name" }, group.name || ("分组 " + group.id)),
           el("span", { className: "airss-focus-group-count" }, (group.events || []).length + " 个焦点事件")
         ),
-        eventNodes
+        el("div", { className: "airss-focus-grid" }, eventNodes)
       );
     });
 
@@ -2222,6 +2207,15 @@
         " ", el("button", { type: "button", className: "airss-focus-btn", onClick: props.onBoard }, "打开展板")) : null,
       groupNodes
     );
+  }
+
+  function FocusSummary(props) {
+    var expanded = useState(false);
+    return el("button", {
+      type: "button", className: "airss-focus-summary", "aria-expanded": expanded[0],
+      title: expanded[0] ? "收起概况" : "查看完整概况",
+      onClick: function () { props.beforeToggle(); expanded[1](!expanded[0]); },
+    }, props.text);
   }
 
   function ReadingSettingsCard(props) {
@@ -2277,6 +2271,75 @@
       ),
       el("div", { style: S.note },
         "新文章始终立即可读；评分只处理未读、未推送的文章，不阻塞推送与每日总结。")
+    );
+  }
+
+  function PromptRewrite(props) {
+    var dialog = useState(function () { return { current: null }; })[0];
+    var instruction = useState("");
+    var busy = useState(false);
+    var error = useState("");
+    var undo = useState(null);
+    var request = useState(function () { return { id: 0 }; })[0];
+    var label = { score: "标题评分", summary: "每日总结", preference: "个人兴趣偏好" }[props.kind];
+
+    function cancel() {
+      request.id++;
+      busy[1](false);
+      dialog.current.close();
+    }
+
+    function submit() {
+      if (busy[0] || !instruction[0].trim()) return;
+      var id = ++request.id;
+      busy[1](true);
+      error[1]("");
+      postJSON(API + "/board/prompt-rewrite", {
+        kind: props.kind, instruction: instruction[0].trim(),
+        prompt: props.value.trim() || props.fallback || "",
+      }).then(function (data) {
+        if (!dialog.current || id !== request.id) return;
+        if (!data || typeof data.prompt !== "string" || !data.prompt.trim()) throw new Error("模型没有返回提示词");
+        undo[1]({ before: props.value, after: data.prompt });
+        props.onChange(data.prompt);
+        instruction[1]("");
+        cancel();
+      }).catch(function (e) {
+        if (!dialog.current || id !== request.id) return;
+        error[1](e.message || String(e));
+        busy[1](false);
+      });
+    }
+
+    return el(React.Fragment, null,
+      el("button", {
+        type: "button", style: S.btn, disabled: props.disabled,
+        onClick: function () { error[1](""); dialog.current.showModal(); },
+      }, "AI 请求"),
+      undo[0] && props.value === undo[0].after ? el("button", {
+        type: "button", style: S.btn, disabled: props.disabled,
+        onClick: function () { props.onChange(undo[0].before); undo[1](null); },
+      }, "撤销 AI 修改") : null,
+      el("dialog", {
+        ref: dialog, "aria-label": "AI 请求 · " + label,
+        onCancel: function (e) { e.preventDefault(); cancel(); },
+        style: { margin: "auto", width: "min(480px, 90vw)", boxSizing: "border-box", padding: 18,
+          background: "var(--background, #1c1c1e)", color: "inherit", border: "1px solid rgba(127,127,127,.4)", borderRadius: 12 },
+      },
+        el("strong", null, "AI 请求 · " + label),
+        el("p", { style: S.note }, "将要求和当前内容发送给标题评分模型（airss_reading）。结果仅回填，需手动保存。"),
+        el("textarea", {
+          style: S.textarea, value: instruction[0], disabled: busy[0], "aria-label": "修改要求",
+          placeholder: "请输入希望增加、删除或调整的内容…",
+          onChange: function (e) { instruction[1](e.target.value); },
+        }),
+        error[0] ? el("div", { role: "alert", className: "airss-focus-error" }, error[0]) : null,
+        el("div", { style: { display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 } },
+          el("button", { type: "button", style: S.btn, onClick: cancel }, "取消"),
+          el("button", { type: "button", style: S.btn, disabled: busy[0] || !instruction[0].trim(), onClick: submit },
+            busy[0] ? "生成中…" : "生成并回填")
+        )
+      )
     );
   }
 
@@ -2368,6 +2431,8 @@
       el("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 } },
         el("button", { type: "button", style: S.btn, disabled: busy, onClick: savePrompt },
           busy ? "保存中…" : "保存全局评分提示词"),
+        el(PromptRewrite, { kind: "score", value: prompt, fallback: title.default_prompt, disabled: busy,
+          onChange: function (value) { setPrompt(value); setSaved(""); } }),
         el("button", {
           type: "button", style: S.btn,
           onClick: function () { setPrompt(""); setSaved(""); },
@@ -2499,7 +2564,7 @@
     var available = availState[0], setAvailable = availState[1];
     var metaState = useState(null);
     var boardMeta = metaState[0], setBoardMeta = metaState[1];
-    var countsState = useState({ total: 0, unread: 0, starred: 0, filtered: 0 });
+    var countsState = useState({ total: 0, unread: 0, starred: 0, disliked: 0, filtered: 0 });
     var counts = countsState[0], setCounts = countsState[1];
     var groupsState = useState([]);
     var groups = groupsState[0], setGroups = groupsState[1];
@@ -2823,7 +2888,7 @@
           setBoardMeta(d || null);
           setAvailable(!!d.available);
           if (d.available) {
-            setCounts(d.counts || { total: 0, unread: 0, starred: 0, filtered: 0 });
+            setCounts(d.counts || { total: 0, unread: 0, starred: 0, disliked: 0, filtered: 0 });
             setGroups(d.groups || []);
             setSubs(d.subscriptions || []);
             var allGroups = d.groups || [];
@@ -3443,8 +3508,20 @@
       if (ev) ev.stopPropagation();
       var next = item.feedback === value ? 0 : value;
       postJSON(API + "/board/items/" + item.id + "/feedback", { value: next })
-        .then(function () { patchItem(item.id, { feedback: next }); })
-        .catch(function () {});
+        .then(function () {
+          patchItem(item.id, { feedback: next });
+          var delta = Number(next === -1) - Number(item.feedback === -1);
+          if (!delta || refBox.current.images !== imagesMode) return;
+          setCounts(function (c) {
+            return Object.assign({}, c, { disliked: Math.max(0, (c.disliked || 0) + delta) });
+          });
+          if (delta < 0 && refBox.current.view === "disliked" &&
+              refBox.current.items.some(function (it) { return it.id === item.id; })) {
+            setItems(function (prev) { return prev.filter(function (it) { return it.id !== item.id; }); });
+            setTotal(function (n) { return Math.max(0, n - 1); });
+          }
+        })
+        .catch(function (e) { configMessage("反馈失败：" + (e.message || e)); });
     }
 
     function onStar(item, ev) {
@@ -3562,7 +3639,7 @@
       }
       if (query) scope.push("搜索「" + query + "」");
       if (activeView !== "all") {
-        var viewLabel = { unread: "未读", starred: "收藏", filtered: "已过滤" };
+        var viewLabel = { unread: "未读", starred: "收藏", disliked: "不感兴趣", filtered: "已过滤" };
         scope.push(viewLabel[activeView] || activeView);
       }
       return (imagesMode ? "图片 · " : "阅读 · ") + (scope.length ? scope.join("、") : "全部订阅源");
@@ -4185,6 +4262,35 @@
       );
     }
 
+    function renderImageCard(item) {
+      var height = isMobile ? 204 : 260;
+      var title = item.title || "(无标题)";
+      var clipped = { overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
+      return el("div", {
+        key: item.id, "data-airss-card": item.id,
+        style: cardStyle(item, Object.assign({}, S.card, {
+          boxSizing: "border-box", width: "max-content", minWidth: "min(158px, 100%)", maxWidth: "100%",
+        })),
+        onClick: function () { openItem(item); },
+      },
+        item.image ? el("img", {
+          src: item.image, loading: "lazy", alt: "",
+          style: { width: "auto", alignSelf: "center", maxWidth: "100%", height: height, objectFit: "contain" },
+        }) : el("div", {
+          style: Object.assign({}, S.note, { height: height, display: "grid", placeItems: "center" }),
+        }, item.cover_pending ? "加载封面…" : "暂无图片"),
+        // 图片决定卡片宽度，标题和元信息不参与固有宽度计算。
+        el("div", { style: Object.assign({}, S.cardBody, {
+          boxSizing: "border-box", width: 0, minWidth: "100%", padding: "8px 7px", gap: 4,
+        }) },
+          el("div", { style: { display: "flex", gap: 5, alignItems: "center", height: 21 } },
+            unreadDot(item), el("div", { title: title, style: Object.assign({}, S.cardTitle, clipped) }, title)),
+          el("div", { style: Object.assign({}, S.metaLine, { height: 18, flexWrap: "nowrap", overflow: "hidden", whiteSpace: "nowrap" }) }, metaBits(item)),
+          actionButtons(item, { flexWrap: "nowrap", gap: 2, overflowX: "auto", height: 30 })
+        )
+      );
+    }
+
     function renderCard(item) {
       var children = [];
       if (item.image) {
@@ -4471,6 +4577,7 @@
         ["unread", "未读", counts.unread],
         ["all", "全部", counts.total],
         ["starred", "收藏", counts.starred],
+        ["disliked", "不感兴趣", counts.disliked],
         ["filtered", "已过滤", counts.filtered],
       ];
       var viewLabel = "未读";
@@ -4689,6 +4796,7 @@
         main = el("div", { style: S.empty },
           activeView === "unread" ? (imagesMode ? "暂无未读图片。" : "暂无未读条目，都看完啦。")
             : activeView === "starred" ? "还没有收藏的条目。"
+            : activeView === "disliked" ? "没有标记为不感兴趣的条目。"
             : activeView === "filtered" ? "没有低于过滤阈值的评分文章，也没有历史 AI 过滤记录。"
             : (imagesMode ? "没有符合条件的图片。" : "没有符合条件的条目。"));
       } else {
@@ -4706,7 +4814,9 @@
         } else if (activeLayout === "list") {
           listNode = el("div", { style: S.listWrap }, items.map(renderRow));
         } else {
-          listNode = el("div", { style: S.grid }, items.map(renderCard));
+          listNode = imagesMode
+            ? el("div", { style: { display: "flex", flexWrap: "wrap", gap: 10 } }, items.map(renderImageCard))
+            : el("div", { style: S.grid }, items.map(renderCard));
         }
         main = el("div", null,
           listNode,
@@ -5149,7 +5259,7 @@
 
     /* ---- 分组页（原「总结」页） ---- */
     function PromptEditor(props) {
-      // props: {initial, placeholder, onSave(text), saveLabel, draftKey}
+      // props: {initial, kind, fallback, placeholder, onSave(text), saveLabel, draftKey}
       // 草稿存 refBox：父级重渲染导致组件重挂载时，未保存的输入不丢。
       var draftKey = props.draftKey || "prompt";
       var st = useState(function () {
@@ -5159,15 +5269,16 @@
       var text = st[0], setText = st[1];
       var savedState = useState(false);
       var saved = savedState[0], setSaved = savedState[1];
+      function change(value) {
+        setText(value);
+        refBox.current["draft:" + draftKey] = value;
+        setSaved(false);
+      }
       return el("div", null,
         el("textarea", {
           style: S.textarea, value: text,
           placeholder: props.placeholder || "",
-          onChange: function (e) {
-            setText(e.target.value);
-            refBox.current["draft:" + draftKey] = e.target.value;
-            setSaved(false);
-          },
+          onChange: function (e) { change(e.target.value); },
         }),
         el("div", { style: { display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap" } },
           el("button", {
@@ -5181,6 +5292,7 @@
               });
             },
           }, props.saveLabel || "保存"),
+          el(PromptRewrite, { kind: props.kind, value: text, fallback: props.fallback, onChange: change }),
           props.onClear ? el("button", {
             style: S.btn,
             onClick: function () {
@@ -5792,6 +5904,7 @@
           el(PromptEditor, {
             key: "gp-" + (settings.summary_prompt ? "set" : "empty"),
             draftKey: "global-prompt",
+            kind: "summary", fallback: settings.default_summary_prompt,
             initial: settings.summary_prompt || "",
             placeholder: "留空则使用内置默认提示词（资深资讯编辑日报格式）",
             saveLabel: "保存全局提示词",
@@ -6034,6 +6147,7 @@
           el(PromptEditor, {
             key: "score-" + groupId + "-" + (g.score_prompt ? "set" : "empty"),
             draftKey: "score-prompt-" + groupId,
+            kind: "score", fallback: summary.reading.title.effective_prompt,
             initial: g.score_prompt || "",
             placeholder: g.effective_score_prompt || "留空继承全局评分提示词",
             saveLabel: "保存评分提示词",
@@ -6072,6 +6186,12 @@
           el("div", { style: { display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap" } },
             el("button", { type: "button", style: S.btn, disabled: busy, onClick: savePreference },
               busy ? "保存中…" : "保存兴趣偏好"),
+            el(PromptRewrite, { kind: "preference", value: preference, disabled: busy,
+              onChange: function (value) {
+                setPreference(value);
+                refBox.current["draft:pref-" + groupId] = value;
+                setPrefSaved(false);
+              } }),
             el("button", { type: "button", style: S.btn, disabled: busy, onClick: clearPreference }, "清空"),
             prefSaved ? el("span", { style: { fontSize: 12, opacity: 0.7, alignSelf: "center" } }, "已保存") : null
           )
@@ -6123,6 +6243,7 @@
           el(PromptEditor, {
             key: "summary-" + groupId + "-" + (g.persona_prompt ? "set" : "empty"),
             draftKey: "group-prompt-" + groupId,
+            kind: "summary", fallback: summary.global_summary_prompt || props.defaultSummaryPrompt,
             initial: g.persona_prompt || "",
             placeholder: "留空则使用面板全局提示词 / 内置默认",
             saveLabel: "保存总结提示词",
