@@ -1908,6 +1908,8 @@ var el = React.createElement;
     props = props || {};
     var statePair = useState({ loading: true, data: null, error: "" });
     var focusState = statePair[0], setFocusState = statePair[1];
+    var unreadFilter = useState(function () { return readStored("airss.focusUnread", "0") === "1"; });
+    var unreadOnly = unreadFilter[0];
     var collapsePair = useState({});
     var collapsed = collapsePair[0], setCollapsed = collapsePair[1];
     var box = useState(function () {
@@ -1921,6 +1923,7 @@ var el = React.createElement;
     })[0];
     box.current.data = focusState.data;
     box.current.collapsed = collapsed;
+    box.current.unreadOnly = unreadOnly;
 
     function reportRead(report) {
       return !!(report && (report.read || report.is_read || report.delivered));
@@ -1998,7 +2001,7 @@ var el = React.createElement;
           return Object.assign({}, previous, { loading: !previous.data, error: "" });
         });
       }
-      return fetchJSON(API + "/board/focus")
+      return fetchJSON(API + "/board/focus" + (box.current.unreadOnly ? "?unread_only=true" : ""))
         .then(function (data) {
           if (!box.current.alive || requestId !== box.current.request) return;
           syncCollapse(data.groups);
@@ -2052,7 +2055,10 @@ var el = React.createElement;
       if (!unique.length) return Promise.resolve();
       unique.forEach(function (id) { box.current.busy[String(id)] = true; });
       updateReportsRead(unique, true);
-      return postJSON(API + "/board/read-many", { ids: unique })
+      var imageGroup = box.current.data.groups.some(function (group) {
+        return group.image && group.events.some(function (event) { return String(event.id) === String(eventId); });
+      });
+      return postJSON(API + "/board/read-many", { ids: unique, images: imageGroup })
         .then(function (response) {
           if (response && (response.ok === false || response.available === false)) {
             throw new Error("批量标记已读暂不可用");
@@ -2063,6 +2069,7 @@ var el = React.createElement;
         })
         .catch(function (error) {
           unique.forEach(function (id) { delete box.current.busy[String(id)]; });
+          updateReportsRead(unique, false);
           setFocusState(function (previous) {
             return Object.assign({}, previous, {
               error: (error && error.message) || "标记已读失败",
@@ -2165,8 +2172,8 @@ var el = React.createElement;
       setCollapsed(next);
     }
 
-    function openArticle(item) {
-      if (typeof props.onArticle === "function") props.onArticle(item);
+    function openArticle(item, images) {
+      if (typeof props.onArticle === "function") props.onArticle(item, images);
       window.setTimeout(function () {
         if (box.current.alive) loadFocus(true);
       }, 700);
@@ -2174,6 +2181,13 @@ var el = React.createElement;
 
     var data = focusState.data;
     var groups = data && Array.isArray(data.groups) ? data.groups : [];
+    if (unreadOnly) {
+      groups = groups.map(function (group) {
+        return Object.assign({}, group, { events: group.events.filter(function (event) {
+          return event.reports.some(function (report) { return !reportRead(report); });
+        }) });
+      });
+    }
     var pending = data ? (Number(data.pending) || 0) : 0;
     var modelState = data && data.model_state ? data.model_state : "unknown";
     var eventsCount = allEvents(groups).length;
@@ -2247,7 +2261,7 @@ var el = React.createElement;
                 key: report.id,
                 type: "button",
                 className: "airss-focus-report",
-                onClick: function () { openArticle(report); },
+                onClick: function () { openArticle(report, !!group.image); },
               },
                 el("span", { className: "airss-focus-report-title" }, report.title || "（无标题）"),
                 el("span", { className: "airss-focus-report-info" },
@@ -2277,6 +2291,16 @@ var el = React.createElement;
         data ? el("span", { className: "airss-focus-status" },
           (data.enabled ? "智能阅读已开启" : "智能阅读未开启") + " · 待分析 " + pending + " · 事件 " + eventsCount) : null,
         el("div", { className: "airss-focus-actions" },
+          el("label", { className: "airss-focus-btn", style: { display: "inline-flex", alignItems: "center", gap: 5 } },
+            el("input", { type: "checkbox", checked: unreadOnly, onChange: function (e) {
+              var checked = e.target.checked;
+              box.current.seen = {};
+              box.current.lastY = null;
+              box.current.unreadOnly = checked;
+              unreadFilter[1](checked);
+              writeStored("airss.focusUnread", checked ? "1" : "0");
+              loadFocus(false);
+            } }), "仅看未读"),
           el("button", { type: "button", className: "airss-focus-btn", disabled: focusState.loading, onClick: function () { loadFocus(false); } },
             focusState.loading && !data ? "加载中…" : "刷新"),
           el("button", { type: "button", className: "airss-focus-btn", onClick: props.onBoard }, "展板"),
@@ -2290,6 +2314,7 @@ var el = React.createElement;
         el("button", { type: "button", className: "airss-focus-btn", onClick: props.onBoard }, "前往展板")) : null,
       notices,
       data && data.available !== false && !eventsCount ? el("div", { className: "airss-focus-notice" },
+        unreadOnly && data.enabled ? "暂无未读焦点，取消「仅看未读」可回看全部事件。" :
         pending ? "焦点正在积累；普通展板仍可按时间继续阅读。" : "最近 24 小时暂无焦点事件。你仍可前往展板阅读完整信息流。",
         " ", el("button", { type: "button", className: "airss-focus-btn", onClick: props.onBoard }, "打开展板")) : null,
       groupNodes
@@ -2361,6 +2386,97 @@ var el = React.createElement;
     );
   }
 
+  function PromptReview(props) {
+    var dialog = useState(function () { return { current: null }; })[0];
+    var request = useState(function () { return { id: 0 }; })[0];
+    var mode = useState("history"), history = mode[0] === "history";
+    var result = useState(null), data = result[0];
+    var busy = useState(false), error = useState("");
+    var selected = useState(0), compare = useState(-1);
+    var versions = data && data.versions || [];
+    var candidate = history ? versions[selected[0]] && versions[selected[0]].prompt : data && data.preference;
+    var emptyLabel = props.kind === "preference" ? "（未设置偏好）" : props.groupId ? "（继承全局）" : "（使用内置默认）";
+
+    function close() {
+      request.id++;
+      dialog.current.close();
+    }
+    function load(suggestion) {
+      var id = ++request.id;
+      busy[1](true);
+      error[1]("");
+      var url = API + "/board/prompt-history?kind=" + props.kind + (props.groupId ? "&group_id=" + props.groupId : "");
+      var pending = suggestion ? postJSON(API + "/board/preference-suggestion", {
+        group_id: props.groupId, preference: props.value,
+      }) : fetchJSON(url);
+      pending.then(function (response) {
+        if (id !== request.id || !dialog.current) return;
+        if (!response || (suggestion ? !response.preference : !Array.isArray(response.versions))) {
+          throw new Error("返回内容不可用，请重试");
+        }
+        result[1](response);
+        if (!suggestion && response.versions.length > 1 && response.versions[0].prompt === props.value) selected[1](1);
+        busy[1](false);
+      }).catch(function (e) {
+        if (id !== request.id || !dialog.current) return;
+        error[1](e.message || String(e));
+        busy[1](false);
+      });
+    }
+    function open(view) {
+      mode[1](view);
+      selected[1](0); compare[1](-1);
+      result[1](null); error[1](""); busy[1](false);
+      dialog.current.showModal();
+      if (view === "history") load(false);
+    }
+    function column(label, choice, text, allowDraft) {
+      return el("div", { style: { minWidth: 0 } },
+        el("div", { style: S.note }, label),
+        history ? el("select", {
+          "aria-label": label, style: Object.assign({}, S.smallSelect, { width: "100%" }), value: choice[0],
+          onChange: function (e) { choice[1](Number(e.target.value)); },
+        }, allowDraft ? el("option", { value: -1 }, "当前编辑内容") : null,
+          versions.map(function (v, i) {
+            return el("option", { key: i, value: i }, (i + 1) + " · " + new Date(v.saved_at).toLocaleString() + (v.prompt ? "" : " · 已清空"));
+          })) : null,
+        el("div", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.6, fontSize: 13,
+          padding: 10, marginTop: 6, background: "rgba(127,127,127,.08)", maxHeight: "42vh", overflowY: "auto", borderRadius: 8 } }, text || emptyLabel)
+      );
+    }
+    return el(React.Fragment, null,
+      el("button", { type: "button", style: S.btn, disabled: props.disabled, onClick: function () { open("history"); } }, "历史版本"),
+      props.kind === "preference" ? el("button", {
+        type: "button", style: S.btn, disabled: props.disabled, onClick: function () { open("feedback"); },
+      }, "根据反馈优化") : null,
+      el("dialog", {
+        ref: dialog, "aria-label": history ? "历史版本" : "根据反馈优化", onCancel: close,
+        style: { margin: "auto", width: "min(860px, 94vw)", boxSizing: "border-box", padding: 18, maxHeight: "90vh",
+          background: "var(--background, #1c1c1e)", color: "inherit", border: "1px solid rgba(127,127,127,.4)", borderRadius: 12 },
+      },
+        el("strong", null, (history ? "历史版本" : "根据反馈优化") + " · " + props.label),
+        el("p", { style: S.note }, history ? "保留最近 10 个版本。恢复会替换编辑框内容，保存后生效。" :
+          "生成时将本组最近抓取的喜欢、不感兴趣和收藏文章（每类最多 20 篇）的标题、反馈标记及当前偏好发给 airss_reading。确认回填并保存后才影响后续评分。"),
+        busy[0] ? el("p", { role: "status" }, history ? "读取中…" : "正在分析阅读反馈…") : null,
+        error[0] ? el("p", { role: "alert", style: S.errorNote }, error[0]) : null,
+        history && data && !versions.length ? el("p", null, "暂无历史版本，修改并保存后会在这里记录。") : null,
+        !history && data ? el("p", { style: S.note }, "喜欢 " + data.counts.liked + " · 不感兴趣 " + data.counts.disliked + " · 收藏 " + data.counts.starred) : null,
+        typeof candidate === "string" ? el("div", { style: { display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,280px),1fr))" } },
+          column(history ? "对比基准" : "当前偏好", compare, compare[0] < 0 ? props.value : versions[compare[0]].prompt, true),
+          column(history ? "待恢复版本" : "建议偏好", selected, candidate, false)
+        ) : null,
+        el("div", { style: { display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 } },
+          el("button", { type: "button", style: S.btn, onClick: close }, "取消"),
+          !history && !data ? el("button", { type: "button", style: S.btn, disabled: busy[0], onClick: function () { load(true); } }, "生成建议") : null,
+          typeof candidate === "string" ? el("button", {
+            type: "button", style: S.btn, disabled: candidate === props.value,
+            onClick: function () { close(); props.onChange(candidate); },
+          }, history ? "恢复到编辑框" : "确认回填") : null
+        )
+      )
+    );
+  }
+
   function PromptRewrite(props) {
     var dialog = useState(function () { return { current: null }; })[0];
     var instruction = useState("");
@@ -2403,6 +2519,7 @@ var el = React.createElement;
         type: "button", style: S.btn, disabled: props.disabled,
         onClick: function () { error[1](""); dialog.current.showModal(); },
       }, "AI 请求"),
+      el(PromptReview, Object.assign({}, props, { label: label })),
       undo[0] && props.value === undo[0].after ? el("button", {
         type: "button", style: S.btn, disabled: props.disabled,
         onClick: function () { props.onChange(undo[0].before); undo[1](null); },
@@ -2641,6 +2758,87 @@ var el = React.createElement;
     );
   }
 
+  function ImageLightbox(props) {
+    var dialog = useState(function () { return { current: null }; })[0];
+    var stage = useState(function () { return { current: null }; })[0];
+    var zoomState = useState(100), zoom = zoomState[0], setZoom = zoomState[1];
+    var failed = useState(false);
+    var photos = props.items.filter(function (item) { return !!item.image; });
+    var index = photos.findIndex(function (item) { return item.id === props.id; });
+    var item = photos[index];
+
+    useEffect(function () {
+      var node = dialog.current;
+      var previous = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+      node.showModal();
+      return function () { node.close(); document.body.style.overflow = previous; };
+    }, []);
+    useEffect(function () {
+      var node = stage.current;
+      node.scrollLeft = (node.scrollWidth - node.clientWidth) / 2;
+      node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
+    }, [zoom, props.id]);
+    useEffect(function () {
+      if (props.hasMore && !props.loading && index >= photos.length - 2) props.loadMore();
+    }, [props.id, photos.length]);
+
+    function step(delta) {
+      var target = photos[index + delta];
+      if (!target) return;
+      setZoom(100);
+      failed[1](false);
+      props.onSelect(target);
+    }
+    function scale(delta) {
+      setZoom(function (value) { return Math.max(50, Math.min(400, value + delta)); });
+    }
+    function onKey(e) {
+      e.stopPropagation();
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "ArrowLeft") step(-1);
+      else if (e.key === "ArrowRight") step(1);
+      else if (e.key === "+" || e.key === "=") scale(25);
+      else if (e.key === "-") scale(-25);
+      else if (e.key === "0") setZoom(100);
+      else return;
+      e.preventDefault();
+    }
+    function control(title, text, action, disabled) {
+      return el("button", {
+        type: "button", title: title, "aria-label": title, disabled: disabled, onClick: action,
+        style: Object.assign({}, S.iconBtn, { width: "auto", minWidth: 32, padding: "0 7px", opacity: disabled ? 0.35 : 1 }),
+      }, text);
+    }
+    return el("dialog", {
+      ref: dialog, "aria-label": "图片浏览", onKeyDown: onKey, onCancel: props.onClose,
+      style: { margin: 0, width: "100%", height: "100%", maxWidth: "none", maxHeight: "none", padding: 0,
+        border: 0, background: "#101114", color: "#f5f5f5", display: "flex", flexDirection: "column" },
+    },
+      el("div", { style: { display: "flex", gap: 10, alignItems: "center", padding: "10px 14px" } },
+        el("span", { style: { flex: 1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }, title: item.title }, item.title || "无标题"),
+        el("span", { style: { fontSize: 13, opacity: 0.7 } }, (index + 1) + " / " + photos.length),
+        control("关闭图片", "×", props.onClose)
+      ),
+      el("div", { ref: stage, style: { flex: 1, minHeight: 0, overflow: "auto", overscrollBehavior: "contain", display: "flex" } },
+        failed[0] ? el("span", { style: { margin: "auto" } }, "图片加载失败，可打开文章查看。") : el("img", {
+          key: item.id, src: item.image, alt: item.title || "图片", onError: function () { failed[1](true); },
+          onDoubleClick: function () { setZoom(zoom === 100 ? 200 : 100); },
+          style: { width: zoom + "%", height: zoom + "%", maxWidth: "none", maxHeight: "none", objectFit: "contain", flex: "none", margin: "auto" },
+        })
+      ),
+      el("div", { style: { padding: "12px 6px", display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6 } },
+        control("上一张", "←", function () { step(-1); }, !index),
+        control("缩小", "−", function () { scale(-25); }, zoom <= 50),
+        control("重置缩放", zoom + "%", function () { setZoom(100); }),
+        control("放大", "+", function () { scale(25); }, zoom >= 400),
+        control("下一张", "→", function () { step(1); }, index === photos.length - 1),
+        control(item.starred ? "取消收藏" : "收藏", item.starred ? "★ 已收藏" : "☆ 收藏", function () { props.onStar(item); }),
+        control("打开文章", "文章", function () { props.onClose(); props.onOpen(item); })
+      )
+    );
+  }
+
   function BoardPage() {
     var tabState = useState("focus"); // focus | board | images | subs | strategy | logs | settings
     var tab = tabState[0], setTab = tabState[1];
@@ -2651,7 +2849,7 @@ var el = React.createElement;
     var available = availState[0], setAvailable = availState[1];
     var metaState = useState(null);
     var boardMeta = metaState[0], setBoardMeta = metaState[1];
-    var countsState = useState({ total: 0, unread: 0, starred: 0, disliked: 0, filtered: 0 });
+    var countsState = useState({ total: 0, unread: 0, starred: 0, liked: 0, disliked: 0, filtered: 0 });
     var counts = countsState[0], setCounts = countsState[1];
     var groupsState = useState([]);
     var groups = groupsState[0], setGroups = groupsState[1];
@@ -2680,6 +2878,11 @@ var el = React.createElement;
       return imageViewMapRef[viewScopeKey(null)] || readStored("airss.imageViewMode", "card");
     });
     var imageLayout = imageLayoutState[0], setImageLayout = imageLayoutState[1];
+    var imageSize = useState(function () {
+      var saved = readStored("airss.imageSize", "medium");
+      return ["small", "medium", "large"].indexOf(saved) >= 0 ? saved : "medium";
+    });
+    var lightbox = useState(null);
     var sortPreference = readStored("airss.sort", "");
     var sortState = useState(sortPreference === "smart" || sortPreference === "oldest"
       ? sortPreference : "newest");
@@ -2975,7 +3178,7 @@ var el = React.createElement;
           setBoardMeta(d || null);
           setAvailable(!!d.available);
           if (d.available) {
-            setCounts(d.counts || { total: 0, unread: 0, starred: 0, disliked: 0, filtered: 0 });
+            setCounts(d.counts || { total: 0, unread: 0, starred: 0, liked: 0, disliked: 0, filtered: 0 });
             setGroups(d.groups || []);
             setSubs(d.subscriptions || []);
             var allGroups = d.groups || [];
@@ -3595,14 +3798,20 @@ var el = React.createElement;
       if (ev) ev.stopPropagation();
       var next = item.feedback === value ? 0 : value;
       postJSON(API + "/board/items/" + item.id + "/feedback", { value: next })
-        .then(function () {
+        .then(function (response) {
+          if (response.ok === false) throw new Error("反馈暂不可用");
           patchItem(item.id, { feedback: next });
-          var delta = Number(next === -1) - Number(item.feedback === -1);
-          if (!delta || refBox.current.images !== imagesMode) return;
+          if (refBox.current.images !== imagesMode) return;
+          var liked = Number(next === 1) - Number(item.feedback === 1);
+          var disliked = Number(next === -1) - Number(item.feedback === -1);
           setCounts(function (c) {
-            return Object.assign({}, c, { disliked: Math.max(0, (c.disliked || 0) + delta) });
+            return Object.assign({}, c, {
+              liked: Math.max(0, (c.liked || 0) + liked),
+              disliked: Math.max(0, (c.disliked || 0) + disliked),
+            });
           });
-          if (delta < 0 && refBox.current.view === "disliked" &&
+          var view = refBox.current.view;
+          if (((liked < 0 && view === "liked") || (disliked < 0 && view === "disliked")) &&
               refBox.current.items.some(function (it) { return it.id === item.id; })) {
             setItems(function (prev) { return prev.filter(function (it) { return it.id !== item.id; }); });
             setTotal(function (n) { return Math.max(0, n - 1); });
@@ -3615,13 +3824,14 @@ var el = React.createElement;
       if (ev) ev.stopPropagation();
       var next = item.starred ? 0 : 1;
       postJSON(API + "/board/items/" + item.id + "/star", { value: next })
-        .then(function () {
+        .then(function (response) {
+          if (response.ok === false) throw new Error("收藏暂不可用");
           patchItem(item.id, { starred: !!next });
           setCounts(function (c) {
             return Object.assign({}, c, { starred: Math.max(0, (c.starred || 0) + (next ? 1 : -1)) });
           });
         })
-        .catch(function () {});
+        .catch(function (e) { configMessage("更新收藏失败：" + (e.message || e)); });
     }
 
     function onCopyLink(item, ev) {
@@ -3726,7 +3936,7 @@ var el = React.createElement;
       }
       if (query) scope.push("搜索「" + query + "」");
       if (activeView !== "all") {
-        var viewLabel = { unread: "未读", starred: "收藏", disliked: "不感兴趣", filtered: "已过滤" };
+        var viewLabel = { unread: "未读", starred: "收藏", liked: "喜欢", disliked: "不感兴趣", filtered: "已过滤" };
         scope.push(viewLabel[activeView] || activeView);
       }
       return (imagesMode ? "图片 · " : "阅读 · ") + (scope.length ? scope.join("、") : "全部订阅源");
@@ -4349,8 +4559,25 @@ var el = React.createElement;
       );
     }
 
+    function showPhoto(item) {
+      lightbox[1](item.id);
+      markReadLocal(item, true);
+    }
+
+    function photoProps(item) {
+      if (!imagesMode) return {};
+      return {
+        role: "button", tabIndex: 0, "aria-label": "查看大图：" + (item.title || "无标题"),
+        onClick: function (e) { e.stopPropagation(); showPhoto(item); },
+        onKeyDown: function (e) {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showPhoto(item); }
+        },
+      };
+    }
+
     function renderImageCard(item) {
-      var height = isMobile ? 204 : 260;
+      var heights = isMobile ? { small: 150, medium: 204, large: 300 } : { small: 180, medium: 260, large: 380 };
+      var height = heights[imageSize[0]];
       var title = item.title || "(无标题)";
       var clipped = { overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
       return el("div", {
@@ -4360,10 +4587,10 @@ var el = React.createElement;
         })),
         onClick: function () { openItem(item); },
       },
-        item.image ? el("img", {
+        item.image ? el("img", Object.assign(photoProps(item), {
           src: item.image, loading: "lazy", alt: "",
-          style: { width: "auto", alignSelf: "center", maxWidth: "100%", height: height, objectFit: "contain" },
-        }) : el("div", {
+          style: { width: "auto", alignSelf: "center", maxWidth: "100%", height: height, objectFit: "contain", cursor: "zoom-in" },
+        })) : el("div", {
           style: Object.assign({}, S.note, { height: height, display: "grid", placeItems: "center" }),
         }, item.cover_pending ? "加载封面…" : "暂无图片"),
         // 图片决定卡片宽度，标题和元信息不参与固有宽度计算。
@@ -4473,9 +4700,9 @@ var el = React.createElement;
         "data-airss-card": item.id,
         onClick: function () { openItem(item); },
       },
-        item.image ? el("img", {
+        item.image ? el("img", Object.assign(photoProps(item), {
           src: item.image, loading: "lazy", alt: "", style: S.magazineImg,
-        }) : null,
+        })) : null,
         el("div", {
           style: {
             padding: "10px 12px", display: "flex", flexDirection: "column",
@@ -4534,10 +4761,10 @@ var el = React.createElement;
           }, toolbarIcon("close", 14))
         ),
         renderScoreBreakdown(item),
-        item.image ? el("img", {
+        item.image ? el("img", Object.assign(photoProps(item), {
           src: item.image, alt: "", loading: "lazy",
           style: { display: "block", maxWidth: "100%", maxHeight: 260, objectFit: "contain", margin: "10px auto", borderRadius: 8 },
-        }) : null,
+        })) : null,
         el("div", { style: { margin: "10px 0" } }, actionButtons(item)),
         previewDetail && previewDetail.id === previewItem.id
           ? (content
@@ -4664,6 +4891,7 @@ var el = React.createElement;
         ["unread", "未读", counts.unread],
         ["all", "全部", counts.total],
         ["starred", "收藏", counts.starred],
+        ["liked", "喜欢", counts.liked],
         ["disliked", "不感兴趣", counts.disliked],
         ["filtered", "已过滤", counts.filtered],
       ];
@@ -4822,6 +5050,15 @@ var el = React.createElement;
         searchNode,
         isMobile ? null : el("span", { style: { flex: 1, minWidth: 4 } }),
         sortNode,
+        imagesMode && activeLayout === "card" ? el("select", {
+          style: S.smallSelect, "aria-label": "图片尺寸", title: "图片尺寸", value: imageSize[0],
+          onChange: function (e) {
+            refBox.current.suppressScrollReadUntil = Date.now() + 400;
+            imageSize[1](e.target.value);
+            writeStored("airss.imageSize", e.target.value);
+          },
+        }, el("option", { value: "small" }, "小图"), el("option", { value: "medium" }, "中图"),
+          el("option", { value: "large" }, "大图")) : null,
         viewCapsule
       );
 
@@ -4883,6 +5120,7 @@ var el = React.createElement;
         main = el("div", { style: S.empty },
           activeView === "unread" ? (imagesMode ? "暂无未读图片。" : "暂无未读条目，都看完啦。")
             : activeView === "starred" ? "还没有收藏的条目。"
+            : activeView === "liked" ? "没有标记为喜欢的条目。"
             : activeView === "disliked" ? "没有标记为不感兴趣的条目。"
             : activeView === "filtered" ? "没有低于过滤阈值的评分文章，也没有历史 AI 过滤记录。"
             : (imagesMode ? "没有符合条件的图片。" : "没有符合条件的条目。"));
@@ -4922,6 +5160,12 @@ var el = React.createElement;
 
       return el("div", null,
         toolbarWrap, boardContent,
+        imagesMode && lightbox[0] != null && items.some(function (item) { return item.id === lightbox[0] && item.image; })
+          ? el(ImageLightbox, {
+              items: items, id: lightbox[0], onSelect: showPhoto, onStar: onStar, onOpen: openItem,
+              onClose: function () { lightbox[1](null); }, hasMore: hasMore, loading: loading,
+              loadMore: function () { loadItems(false, items.length); },
+            }) : null,
         el("div", { id: "airss-sentinel", style: { height: 8 } }),
         items.length > 0 && autoReadCount
           ? el("div", { style: Object.assign({}, S.note, { textAlign: "center", padding: "6px 0 14px" }) },
@@ -5379,7 +5623,7 @@ var el = React.createElement;
               });
             },
           }, props.saveLabel || "保存"),
-          el(PromptRewrite, { kind: props.kind, value: text, fallback: props.fallback, onChange: change }),
+          el(PromptRewrite, { kind: props.kind, groupId: props.groupId, value: text, fallback: props.fallback, onChange: change }),
           props.onClear ? el("button", {
             style: S.btn,
             onClick: function () {
@@ -6234,7 +6478,7 @@ var el = React.createElement;
           el(PromptEditor, {
             key: "score-" + groupId + "-" + (g.score_prompt ? "set" : "empty"),
             draftKey: "score-prompt-" + groupId,
-            kind: "score", fallback: summary.reading.title.effective_prompt,
+            kind: "score", groupId: groupId, fallback: summary.reading.title.effective_prompt,
             initial: g.score_prompt || "",
             placeholder: g.effective_score_prompt || "留空继承全局评分提示词",
             saveLabel: "保存评分提示词",
@@ -6273,7 +6517,7 @@ var el = React.createElement;
           el("div", { style: { display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap" } },
             el("button", { type: "button", style: S.btn, disabled: busy, onClick: savePreference },
               busy ? "保存中…" : "保存兴趣偏好"),
-            el(PromptRewrite, { kind: "preference", value: preference, disabled: busy,
+            el(PromptRewrite, { kind: "preference", groupId: groupId, value: preference, disabled: busy,
               onChange: function (value) {
                 setPreference(value);
                 refBox.current["draft:pref-" + groupId] = value;
@@ -6330,7 +6574,7 @@ var el = React.createElement;
           el(PromptEditor, {
             key: "summary-" + groupId + "-" + (g.persona_prompt ? "set" : "empty"),
             draftKey: "group-prompt-" + groupId,
-            kind: "summary", fallback: summary.global_summary_prompt || props.defaultSummaryPrompt,
+            kind: "summary", groupId: groupId, fallback: summary.global_summary_prompt || props.defaultSummaryPrompt,
             initial: g.persona_prompt || "",
             placeholder: "留空则使用面板全局提示词 / 内置默认",
             saveLabel: "保存总结提示词",
@@ -6382,7 +6626,7 @@ var el = React.createElement;
     var body = tab === "focus" ? el(FocusPage, {
         onBoard: function () { onBoardTabClick("board"); },
         onSettings: function () { setTab("settings"); },
-        onArticle: function (item) { openItem(item, false); },
+        onArticle: openItem,
         meta: boardMeta, reading: reading, groups: readingGroups, counts: counts,
         isMobile: isMobile, onRefresh: loadMeta,
       })
