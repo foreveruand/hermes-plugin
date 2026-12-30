@@ -1066,6 +1066,47 @@ var el = React.createElement;
      读不到或没记录时回落到全局默认 airss.viewMode。 */
   var VIEW_BY_GROUP_KEY = "airss.viewModeByGroup";
   var IMAGE_VIEW_BY_GROUP_KEY = "airss.imageViewModeByGroup";
+  /* 图片瀑布流：卡片宽度=列宽，高度随图片比例伸展。列数由容器宽度和最小列宽算出。
+     最小列宽保证横板图片在窄列下仍能看清，按小图/中图/大图三档调整。 */
+  var IMAGE_GAP = 10;
+  var IMAGE_COLUMN_MIN = { small: 240, medium: 300, large: 420 };
+
+  function masonryColumnCount(width, minColumn, gap) {
+    if (!width || width <= 0) return 1;
+    var cols = Math.floor((width + gap) / (minColumn + gap));
+    return Math.max(1, Math.min(8, cols));
+  }
+
+  /* 量当前列表容器宽度：节点随布局/加载状态重建时由 callback ref 重新挂观察器。 */
+  function useBoxWidth() {
+    var box = useState(function () {
+      var state = { node: null, ro: null, onResize: null };
+      state.ref = function (node) {
+        if (state.node === node) return;
+        if (state.ro) { state.ro.disconnect(); state.ro = null; }
+        if (state.onResize) { window.removeEventListener("resize", state.onResize); state.onResize = null; }
+        state.node = node;
+        if (!node) return;
+        function measure() {
+          var w = node.getBoundingClientRect ? node.getBoundingClientRect().width : node.clientWidth;
+          if (!(w > 0)) return;
+          setWidth(function (prev) { return Math.abs(prev - w) < 0.5 ? prev : w; });
+        }
+        measure();
+        if (typeof ResizeObserver !== "undefined") {
+          state.ro = new ResizeObserver(measure);
+          state.ro.observe(node);
+        } else {
+          state.onResize = measure;
+          window.addEventListener("resize", measure);
+        }
+      };
+      return state;
+    })[0];
+    var st = useState(0);
+    var width = st[0], setWidth = st[1];
+    return [box.ref, width];
+  }
 
   function readViewMap() {
     try {
@@ -2892,6 +2933,8 @@ var el = React.createElement;
     });
     var imageSort = imageSortState[0], setImageSort = imageSortState[1];
     var activeLayout = imagesMode ? imageLayout : layout;
+    var masonryBox = useBoxWidth();
+    var masonryRef = masonryBox[0], masonryWidth = masonryBox[1];
     var activeView = imagesMode ? imageView : view;
     var setActiveView = imagesMode ? setImageView : setView;
     var activeSort = imagesMode ? imageSort : sort;
@@ -4439,6 +4482,13 @@ var el = React.createElement;
           active: copiedId === item.id, onStyle: S.fbIconCopied,
           onClick: function (e) { onCopyLink(item, e); },
         }) : null,
+        item.link ? el("a", {
+          key: "open", href: item.link, target: "_blank", rel: "noopener noreferrer",
+          style: Object.assign({}, S.fbIcon, btnStyle, { textDecoration: "none", boxSizing: "border-box" }),
+          title: "在新页面打开原网页",
+          "aria-label": "在新页面打开原网页",
+          onClick: function (e) { e.stopPropagation(); },
+        }, articleIcon("external", { size: iconSize })) : null,
       ]);
     }
 
@@ -4576,26 +4626,28 @@ var el = React.createElement;
     }
 
     function renderImageCard(item) {
-      var heights = isMobile ? { small: 150, medium: 204, large: 300 } : { small: 180, medium: 260, large: 380 };
-      var height = heights[imageSize[0]];
       var title = item.title || "(无标题)";
       var clipped = { overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
       return el("div", {
         key: item.id, "data-airss-card": item.id,
         style: cardStyle(item, Object.assign({}, S.card, {
-          boxSizing: "border-box", width: "max-content", minWidth: "min(158px, 100%)", maxWidth: "100%",
+          boxSizing: "border-box", width: "100%", minWidth: 0,
         })),
         onClick: function () { openItem(item); },
       },
         item.image ? el("img", Object.assign(photoProps(item), {
           src: item.image, loading: "lazy", alt: "",
-          style: { width: "auto", alignSelf: "center", maxWidth: "100%", height: height, objectFit: "contain", cursor: "zoom-in" },
+          style: {
+            width: "100%", height: "auto", display: "block",
+            background: "rgba(127,127,127,.08)", cursor: "zoom-in",
+          },
         })) : el("div", {
-          style: Object.assign({}, S.note, { height: height, display: "grid", placeItems: "center" }),
+          style: Object.assign({}, S.note, {
+            width: "100%", aspectRatio: "16 / 9", display: "grid", placeItems: "center",
+          }),
         }, item.cover_pending ? "加载封面…" : "暂无图片"),
-        // 图片决定卡片宽度，标题和元信息不参与固有宽度计算。
         el("div", { style: Object.assign({}, S.cardBody, {
-          boxSizing: "border-box", width: 0, minWidth: "100%", padding: "8px 7px", gap: 4,
+          boxSizing: "border-box", width: "100%", padding: "8px 7px", gap: 4,
         }) },
           el("div", { style: { display: "flex", gap: 5, alignItems: "center", height: 21 } },
             unreadDot(item), el("div", { title: title, style: Object.assign({}, S.cardTitle, clipped) }, title)),
@@ -5051,7 +5103,7 @@ var el = React.createElement;
         isMobile ? null : el("span", { style: { flex: 1, minWidth: 4 } }),
         sortNode,
         imagesMode && activeLayout === "card" ? el("select", {
-          style: S.smallSelect, "aria-label": "图片尺寸", title: "图片尺寸", value: imageSize[0],
+          style: S.smallSelect, "aria-label": "图片尺寸（列宽）", title: "图片尺寸（列宽）", value: imageSize[0],
           onChange: function (e) {
             refBox.current.suppressScrollReadUntil = Date.now() + 400;
             imageSize[1](e.target.value);
@@ -5139,9 +5191,27 @@ var el = React.createElement;
         } else if (activeLayout === "list") {
           listNode = el("div", { style: S.listWrap }, items.map(renderRow));
         } else {
-          listNode = imagesMode
-            ? el("div", { style: { display: "flex", flexWrap: "wrap", gap: 10 } }, items.map(renderImageCard))
-            : el("div", { style: S.grid }, items.map(renderCard));
+          if (imagesMode) {
+            var imageMinColumn = IMAGE_COLUMN_MIN[imageSize[0]] || IMAGE_COLUMN_MIN.medium;
+            var imageColumns = masonryColumnCount(masonryWidth, imageMinColumn, IMAGE_GAP);
+            var masonryCols = [];
+            for (var col = 0; col < imageColumns; col++) masonryCols.push([]);
+            items.forEach(function (item, idx) { masonryCols[idx % imageColumns].push(item); });
+            listNode = el("div", {
+              ref: masonryRef,
+              style: { display: "flex", alignItems: "flex-start", gap: IMAGE_GAP },
+            }, masonryCols.map(function (colItems, ci) {
+              return el("div", {
+                key: "masonry-col-" + ci,
+                style: {
+                  flex: "1 1 0", minWidth: 0,
+                  display: "flex", flexDirection: "column", gap: IMAGE_GAP,
+                },
+              }, colItems.map(renderImageCard));
+            }));
+          } else {
+            listNode = el("div", { style: S.grid }, items.map(renderCard));
+          }
         }
         main = el("div", null,
           listNode,

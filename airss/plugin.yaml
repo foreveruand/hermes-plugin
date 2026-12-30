@@ -1,5 +1,5 @@
 name: airss
-version: "1.3.4"
+version: "1.3.5"
 description: "RSS subscriptions, opt-in smart reading, daily highlights, image browsing, AI digests and multi-platform notifications for Hermes Agent."
 author: "custom"
 provides_tools:
