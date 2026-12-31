@@ -2111,3 +2111,38 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Compact character detail; colors follow the host dashboard theme. */
+.nt-modal .nt-hero {
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 13px;
+  padding: 12px;
+  margin-bottom: 8px;
+}
+.nt-modal .nt-hero-art { width: 76px; aspect-ratio: 3 / 4; }
+.nt-modal .nt-hero-title h2 { font-size: 20px; }
+.nt-modal .nt-hero-info { gap: 5px; }
+.nt-compact-score { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; color: var(--nt-muted); font-size: 12px; }
+.nt-compact-score strong { color: var(--nt-fg); font-size: 16px; }
+.nt-target-details, .nt-advice-details { color: var(--nt-muted); font-size: 12px; }
+.nt-target-details summary, .nt-advice-details summary { cursor: pointer; padding: 4px 0; }
+.nt-target-details .nt-target-box { margin-top: 6px; background: var(--nt-card); }
+.nt-detail-content { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.nt-meta-compact { border: 1px solid var(--nt-border); border-radius: var(--nt-radius); background: var(--nt-card); }
+.nt-meta-compact > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; padding: 9px 12px; cursor: pointer; color: var(--nt-muted); font-size: 12px; list-style: none; }
+.nt-meta-compact > summary::-webkit-details-marker { display: none; }
+.nt-meta-compact > summary strong { color: var(--nt-fg); margin-left: 4px; }
+.nt-meta-edit { margin-left: auto; color: var(--nt-accent); }
+.nt-meta-compact .nt-meta { border: 0; border-top: 1px solid var(--nt-border); border-radius: 0; background: transparent; }
+.nt-advice { padding: 9px 12px; border-left: 3px solid var(--nt-accent); }
+.nt-advice > .nt-panel-head { justify-content: flex-start; align-items: baseline; margin: 0; }
+.nt-advice > .nt-panel-head h3 { flex: none; }
+.nt-advice-details .nt-actions-list { margin-top: 6px; }
+.nt-gear-bar { background: transparent; border: 0; border-radius: 0; padding: 3px 0; }
+.nt-piece { padding: 9px 11px; }
+.nt-piece-head { padding-bottom: 6px; border-bottom: 1px solid var(--nt-border); }
+.nt-affix-select, .nt-tier-select, .nt-value-input, .nt-lock { background: var(--nt-card-2); color: var(--nt-fg); }
+@media (max-width: 760px) {
+  .nt-modal .nt-hero { grid-template-columns: 60px minmax(0, 1fr); }
+  .nt-modal .nt-hero-art { width: 60px; }
+}

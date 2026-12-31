@@ -6,41 +6,9 @@ import {
   useState,
 } from "./sdk.js";
 import { Portrait } from "./portrait.jsx";
-import { percent, scoreColor, cleanAdvice, tierClass, TIER_OPTIONS } from "./util.js";
+import { percent, cleanAdvice, tierClass, TIER_OPTIONS } from "./util.js";
 import { GearBoard } from "./gear.jsx";
 import { getDetail, saveGearBatch, saveMeta, removeCharacter, saveTarget, refreshEvaluation, uploadPortrait } from "./api.js";
-
-function BigRing({ score, grade }) {
-  const pct = percent(score);
-  if (pct === null) return null;
-  const size = 116;
-  const stroke = 8;
-  const radius = (size - stroke) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const filled = Math.max(0, Math.min(1, Number(score))) * circumference;
-  return (
-    <div className="nt-big-ring" title="按四部位装备词条计算">
-      <svg width={size} height={size} viewBox={"0 0 " + size + " " + size}>
-        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="rgba(255,255,255,0.14)" strokeWidth={stroke} />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke={scoreColor(score)}
-          strokeWidth={stroke}
-          strokeDasharray={filled + " " + circumference}
-          strokeLinecap="round"
-          transform={"rotate(-90 " + size / 2 + " " + size / 2 + ")"}
-        />
-      </svg>
-      <div className="nt-big-ring-text">
-        <strong>{pct}%</strong>
-        <span>{grade || "—"}</span>
-      </div>
-    </div>
-  );
-}
 
 function TierBadge({ tier, trend }) {
   if (!tier) return null;
@@ -120,6 +88,8 @@ function MetaEditor({ character, target, onSave, disabled }) {
   };
 
   return (
+    <details className="nt-meta-compact">
+      <summary><span>技能 <strong>{(character.skills || []).join(" / ") || "—"}</strong></span><span>收藏品 <strong>{character.collectible || "—"}</strong></span><span>魔方 <strong>{target.cube || "—"}</strong></span><span className="nt-meta-edit">{dirty ? "有未保存修改 · " : ""}编辑</span></summary>
     <section className="nt-panel nt-meta">
       <div className="nt-panel-head">
         <h3>技能 / 收藏品</h3>
@@ -155,6 +125,7 @@ function MetaEditor({ character, target, onSave, disabled }) {
         </button>
       </div>
     </section>
+    </details>
   );
 }
 
@@ -165,8 +136,9 @@ function AdvicePanel({ diag }) {
     <section className="nt-panel nt-advice">
       <div className="nt-panel-head">
         <h3>下一步建议</h3>
-        <span className="nt-muted">预计合计 {total.toFixed(1)} 石头（按每件独立估算）</span>
+        <span>{diag.actions && diag.actions.length ? cleanAdvice(diag.actions[0]) : "暂无建议"}</span>
       </div>
+      <details className="nt-advice-details"><summary>查看完整建议与预算 · 预计 {total.toFixed(1)} 石头</summary>
       <div className="nt-actions-list">
         {(diag.actions || []).map((action, index) => (
           <div className="nt-action" key={index}>
@@ -196,6 +168,7 @@ function AdvicePanel({ diag }) {
           </details>
         ))}
       </div>
+      </details>
     </section>
   );
 }
@@ -824,23 +797,8 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
             <span className="nt-muted">{character.element} / {character.class} · 爆裂 {character.burst} · {character.weapon}</span>
           </div>
           <RatingsRow ratings={target.ratings} />
-          <div className="nt-role">{character.role || "—"}</div>
           {owned ? (
-            <div className="nt-hero-stats">
-              <div className="nt-hero-score">
-                <BigRing score={diag ? diag.score : 0} grade={diag ? diag.grade : ""} />
-              </div>
-              <div className="nt-hero-facts">
-                <div><span>技能</span><strong>{(character.skills || []).join("/")}</strong><em>目标 {(target.skills || []).join("/")}</em></div>
-                <div>
-                  <span>有效词条</span>
-                  <strong>{diag ? diag.effective : 0} 条</strong>
-                  <em>按当前装备统计</em>
-                </div>
-                <div><span>魔方</span><strong>{target.cube || "—"}</strong><em>收藏品 {character.collectible || "—"}</em></div>
-                <div><span>下一动作</span><strong className="nt-priority">{diag ? diag.priority : "—"}</strong></div>
-              </div>
-            </div>
+            <div className="nt-compact-score">养成度 <strong>{diag && percent(diag.score) !== null ? percent(diag.score) + "%" : "—"}</strong><span>有效词条 {diag ? diag.effective : 0} 条</span></div>
           ) : (
             <div className="nt-add-box">
               <p>这个角色还没有加入看板。点卡片时会自动加入；直接打开详情时也可以在这里加入。加入后以技能 1/1/1、空装备开始，不会自动填目标等级。</p>
@@ -849,7 +807,7 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
               </button>
             </div>
           )}
-          <TargetSummary target={target} inline onEdit={() => setEditingTarget(true)} />
+          <details className="nt-target-details"><summary>培养依据与目标</summary><TargetSummary target={target} inline onEdit={() => setEditingTarget(true)} /></details>
           {target.eval && (target.eval.summary || (target.eval.teams || []).length) ? (
             <details className="nt-eval-box">
               <summary>
@@ -907,7 +865,9 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
       ) : null}
 
       {owned ? (
-        <div className="nt-detail-grid">
+        <div className="nt-detail-content">
+          <MetaEditor character={character} target={target} onSave={handleSaveMeta} disabled={Boolean(conflict) || !canEdit} />
+          <AdvicePanel diag={diag} />
           <GearBoard
             key={character.name}
             gear={character.gear}
@@ -919,10 +879,6 @@ export function Detail({ name, bootstrap, onClose, onSaved, onAdd, onFetchPortra
             onSave={handleSaveGear}
             disabled={Boolean(conflict) || !canEdit}
           />
-          <div className="nt-side">
-            <AdvicePanel diag={diag} />
-            <MetaEditor character={character} target={target} onSave={handleSaveMeta} disabled={Boolean(conflict) || !canEdit} />
-          </div>
         </div>
       ) : null}
     </DetailModal>
